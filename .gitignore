@@ -1,0 +1,24 @@
+# Rust build outputs (contains 100MB+ debug test binaries & caches)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Built release packages / installers (upload these to GitHub Releases instead)
+/dist/
+
+# Local app runtime/config state & temporary files
+/autosave/
+preferences.json
+controls.json
+*.tmp
+*.bak
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*~

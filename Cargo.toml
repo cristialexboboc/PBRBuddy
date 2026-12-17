@@ -1,0 +1,37 @@
+[package]
+name = "pbrbuddy"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/cristialexboboc/PBRBuddy"
+description = "Fast, streamlined desktop Rust application for retro-oriented PBR texture generation and 2D texture painting"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.29"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.0"
+gltf = { version = "1.4", features = ["utils", "names"] }
+tobj = "4.0"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

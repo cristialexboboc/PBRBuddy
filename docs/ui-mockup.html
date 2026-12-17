@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="vgui-classic">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PBRBuddy — Retro Image-to-PBR &amp; Texture Painter (UI Mockup + Design Spec)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+
+<body>
+  <div class="app-shell">
+    <!-- ===================================================================
+         TITLE BAR (2003 Steam / VGUI Window Chrome)
+         =================================================================== -->
+    <header class="title-bar">
+      <div class="title-left">
+        <span class="steam-badge" title="PBRBuddy">PB</span>
+        <span class="title-text">PBRBuddy — rust_crate_retro.pbrb</span>
+        <span class="title-meta" id="doc-badge">128×128 | R16 Height | Retro PBR</span>
+      </div>
+      <div class="title-right">
+        <div class="mode-switch">
+          <button class="vgui-btn active" id="mode-mockup-btn" type="button">UI Mockup</button>
+          <button class="vgui-btn" id="mode-spec-btn" type="button">Design &amp; Tech Spec</button>
+        </div>
+        <label class="toolbar-label" for="theme-select">Theme:</label>
+        <select id="theme-select" class="vgui-select" title="Switch UI Theme">
+          <option value="vgui-classic" selected>VGUI Classic (2003 Steam)</option>
+          <option value="neutral-dark">Neutral Dark (Color-Safe)</option>
+          <option value="neutral-light">Neutral Light (Win2K)</option>
+          <option value="halflife-amber">Half-Life Amber</option>
+          <option value="cobalt-slate">Cobalt Slate</option>
+        </select>
+        <label class="vgui-check" title="Force mid-gray #505050 surround behind viewports for color accuracy">
+          <input type="checkbox" id="neutral-surround-toggle" />
+          <span>Neutral Surround</span>
+        </label>
+        <div class="win-controls">
+          <button class="vgui-btn win-btn" type="button" title="Minimize">_</button>
+          <button class="vgui-btn win-btn" type="button" title="Maximize">□</button>
+          <button class="vgui-btn win-btn" type="button" title="Close">×</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- ===================================================================
+         MENU BAR
+         =================================================================== -->
+    <nav class="menu-bar">
+      <div class="menu-items">
+        <span class="menu-item"
+          data-menu="New .pbrb | Open .pbrb | Import Base Texture | Save .pbrb | Quick Export">File</span>
+        <span class="menu-item" data-menu="Undo | Redo | Copy Channel | Paste Channel | Preferences">Edit</span>
+        <span class="menu-item"
+          data-menu="Resize Texture | Pixelizer | Indexed Dither | Tile Seamless Check">Image</span>
+        <span class="menu-item" data-menu="Cube | Sphere | Plane | Cylinder | Torus | Import .GLB/.OBJ">Model</span>
+        <span class="menu-item" data-menu="New Paint Layer | New Fill Layer | Add AO Mask | Merge Visible">Layers</span>
+        <span class="menu-item"
+          data-menu="Height from Luma | Sobel/Scharr Normal | UV Seam Dilation | Blue Noise Dither">Filters</span>
+        <span class="menu-item"
+          data-menu="Split 3D+2D | Channel Solo (1-8) | Neutral Surround | Reset Camera">View</span>
+        <span class="menu-item"
+          data-menu="Export PNG/JPG/BMP | Export ORM | Godot .tres | Blender 4.4-4.8+ (.py + .glb)">Export</span>
+        <span class="menu-item" data-menu="Shortcuts | Tablet Setup | About PBRBuddy">Help</span>
+      </div>
+      <span class="menu-hint" id="menu-hint">Interactive Prototype: Paint on 2D canvas, adjust PBR sliders, switch
+        themes, orbit 3D view!</span>
+    </nav>
+
+    <!-- ===================================================================
+         TOP CONTEXT TOOLBAR
+         =================================================================== -->
+    <div class="context-bar" id="context-bar">
+      <div class="toolbar-group">
+        <button class="vgui-btn" id="undo-btn" type="button" title="Undo (Ctrl+Z)">↶ Undo (<span
+            id="undo-count">0</span>)</button>
+        <button class="vgui-btn" id="redo-btn" type="button" title="Redo (Ctrl+Y)">↷ Redo (<span
+            id="redo-count">0</span>)</button>
+      </div>
+
+      <div class="toolbar-group">
+        <span class="toolbar-label">Size</span>
+        <input type="range" id="brush-size" class="vgui-slider" min="1" max="24" value="4" style="width:68px" />
+        <span class="mono accent" id="brush-size-val">4px</span>
+        <span class="toolbar-label">Opacity</span>
+        <input type="range" id="brush-opacity" class="vgui-slider" min="10" max="100" value="100" style="width:60px" />
+        <span class="mono accent" id="brush-opacity-val">100%</span>
+      </div>
+
+      <div class="toolbar-group">
+        <button class="vgui-btn active" id="seamless-btn" type="button"
+          title="Wrap brush strokes seamlessly across UV edges">Seamless</button>
+        <button class="vgui-btn active" id="filter-mode-btn" type="button"
+          title="Toggle Nearest-Neighbor (Retro) vs Linear texture sampling">Nearest</button>
+        <button class="vgui-btn" id="tiling-btn" type="button" title="Cycle 3D tiling preview">Tile: 1×1</button>
+      </div>
+
+      <div class="toolbar-group">
+        <span class="toolbar-label">Solo:</span>
+        <div class="channel-pills" id="solo-pills">
+          <button class="vgui-btn channel-pill active" data-solo="final" title="Hotkey: 1">1:Final</button>
+          <button class="vgui-btn channel-pill" data-solo="diffuse" title="Hotkey: 2">2:Diff</button>
+          <button class="vgui-btn channel-pill" data-solo="height" title="Hotkey: 3">3:Hgt</button>
+          <button class="vgui-btn channel-pill" data-solo="normal" title="Hotkey: 4">4:Nrm</button>
+          <button class="vgui-btn channel-pill" data-solo="roughness" title="Hotkey: 5">5:Rgh</button>
+          <button class="vgui-btn channel-pill" data-solo="metallic" title="Hotkey: 6">6:Met</button>
+          <button class="vgui-btn channel-pill" data-solo="ao" title="Hotkey: 7">7:AO</button>
+          <button class="vgui-btn channel-pill" data-solo="emission" title="Hotkey: 8">8:Emi</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================================================================
+         VIEW A: INTERACTIVE UI MOCKUP
+         =================================================================== -->
+    <main id="mockup-view">
+      <!-- LEFT DOCK: Aseprite-style Tools, Palette, Alphas, Tablet -->
+      <aside class="left-dock">
+        <section class="dock-section vgui-sunken">
+          <div class="dock-heading"><span>Tools</span><span class="mono">Aseprite Kit</span></div>
+          <div class="tool-grid" id="tool-grid">
+            <button class="vgui-btn tool-btn active" data-tool="pixel" title="Pixel Pen (B)"><span
+                class="tool-icon">✎</span>Pixel</button>
+            <button class="vgui-btn tool-btn" data-tool="soft" title="Soft Brush (S)"><span
+                class="tool-icon">◉</span>Soft</button>
+            <button class="vgui-btn tool-btn" data-tool="alpha" title="Alpha Stamp (A)"><span
+                class="tool-icon">❖</span>Stamp</button>
+            <button class="vgui-btn tool-btn" data-tool="eraser" title="Eraser (E)"><span
+                class="tool-icon">⌫</span>Erase</button>
+            <button class="vgui-btn tool-btn" data-tool="fill" title="Flood Fill (G)"><span
+                class="tool-icon">▨</span>Fill</button>
+            <button class="vgui-btn tool-btn" data-tool="picker" title="Eyedropper (I)"><span
+                class="tool-icon">⌖</span>Pick</button>
+            <button class="vgui-btn tool-btn" data-tool="line" title="Line Tool (L)"><span
+                class="tool-icon">╱</span>Line</button>
+            <button class="vgui-btn tool-btn" data-tool="rect" title="Rect Tool (U)"><span
+                class="tool-icon">▭</span>Rect</button>
+            <button class="vgui-btn tool-btn" data-tool="mask" title="Mask Paint (M)"><span
+                class="tool-icon">◐</span>Mask</button>
+            <button class="vgui-btn tool-btn" data-tool="smudge" title="Smudge (D)"><span
+                class="tool-icon">≈</span>Smudge</button>
+          </div>
+        </section>
+
+        <section class="dock-section vgui-sunken">
+          <div class="dock-heading"><span>Color &amp; Palette</span><span class="mono" id="active-hex">#C47A3A</span>
+          </div>
+          <div class="color-pair">
+            <div class="fg-bg-box">
+              <div class="swatch-fg" id="fg-swatch" style="background:#C47A3A" title="Foreground Color"></div>
+              <div class="swatch-bg" id="bg-swatch" style="background:#3A4234" title="Background Color (Click to Swap)">
+              </div>
+            </div>
+            <div style="flex:1; display:flex; flex-direction:column; gap:2px;">
+              <input type="color" id="color-picker" value="#c47a3a" class="vgui-input"
+                style="width:100%; padding:0; height:18px;" />
+              <span class="muted" style="font-size:10px;">Click swatch to paint</span>
+            </div>
+          </div>
+          <div class="palette-grid" id="palette-grid"></div>
+        </section>
+
+        <section class="dock-section vgui-sunken">
+          <div class="dock-heading"><span>Brush Alphas</span><span class="mono">CC0</span></div>
+          <div class="alpha-strip" id="alpha-strip">
+            <button class="vgui-btn alpha-btn active" data-alpha="pixel"><span
+                class="alpha-preview">■</span>Pixel</button>
+            <button class="vgui-btn alpha-btn" data-alpha="round"><span class="alpha-preview">●</span>Round</button>
+            <button class="vgui-btn alpha-btn" data-alpha="grunge"><span class="alpha-preview">░</span>Grunge</button>
+            <button class="vgui-btn alpha-btn" data-alpha="scratch"><span class="alpha-preview">╱</span>Scratch</button>
+            <button class="vgui-btn alpha-btn" data-alpha="splatter"><span
+                class="alpha-preview">⠿</span>Splatter</button>
+            <button class="vgui-btn alpha-btn" data-alpha="rivet"><span class="alpha-preview">◎</span>Rivet</button>
+          </div>
+        </section>
+
+        <section class="dock-section vgui-sunken">
+          <div class="dock-heading"><span>Tablet Settings</span><span class="mono">WM_POINTER</span></div>
+          <svg class="tablet-curve" viewBox="0 0 160 48" aria-label="Pressure Curve">
+            <line x1="0" y1="24" x2="160" y2="24" stroke="#363E30" stroke-dasharray="2,2" />
+            <line x1="80" y1="0" x2="80" y2="48" stroke="#363E30" stroke-dasharray="2,2" />
+            <path d="M 4 44 C 52 40, 96 14, 156 4" fill="none" stroke="#C4B550" stroke-width="2" />
+            <circle cx="80" cy="23" r="3" fill="#E2CE63" />
+          </svg>
+          <div style="display:flex; flex-direction:column; gap:3px;">
+            <label class="vgui-check"><input type="checkbox" checked /> Pressure → Size</label>
+            <label class="vgui-check"><input type="checkbox" checked /> Pressure → Opacity</label>
+            <label class="vgui-check"><input type="checkbox" /> Pressure → Height Depth</label>
+            <div class="param-row" style="grid-template-columns: 62px 1fr 30px; margin-top:2px;">
+              <span class="param-label">Smooth</span>
+              <input type="range" id="tablet-smooth" class="vgui-slider" min="0" max="100" value="25" />
+              <span class="param-val" id="tablet-smooth-val">25%</span>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- CENTER SPLIT-SCREEN WORKSPACE: 3D PBR + 2D UV/TEXTURE -->
+      <section class="center-split" id="center-split">
+        <!-- 3D PBR VIEWPORT -->
+        <div class="viewport-pane" id="pane-3d">
+          <div class="pane-header">
+            <span class="pane-title">3D PBR Viewport</span>
+            <div class="pane-controls">
+              <select id="mesh-select" class="vgui-select" title="Preview Primitive or Model">
+                <option value="cube" selected>Primitive: Cube</option>
+                <option value="sphere">Primitive: Sphere</option>
+                <option value="plane">Primitive: Plane</option>
+                <option value="cylinder">Primitive: Cylinder</option>
+                <option value="torus">Primitive: Torus</option>
+              </select>
+              <select id="light-select" class="vgui-select" title="Lighting / IBL Preset">
+                <option value="studio" selected>Light: Studio</option>
+                <option value="hl2">Light: HL2 Day</option>
+                <option value="industrial">Light: Industrial</option>
+                <option value="unlit">Light: Unlit</option>
+              </select>
+              <button class="vgui-btn" id="auto-rotate-btn" type="button">Spin</button>
+              <button class="vgui-btn" id="uv-wire-3d-btn" type="button">Wire</button>
+              <button class="vgui-btn" id="model-import-btn" type="button" title="Simulated .GLB/.OBJ Import">Import
+                .GLB/.OBJ</button>
+            </div>
+          </div>
+          <div class="viewport-well">
+            <canvas id="viewport-3d" width="520" height="460"></canvas>
+            <div class="hud-overlay-top" id="hud-3d-top">Mesh: Crate Cube | Mode: Final Lit | Filter: Nearest</div>
+            <div class="hud-overlay-bottom">
+              <span>LMB/MMB: Orbit | RMB+WASD/QE: Fly</span>
+              <span id="fly-speed-readout">Scroll: Fly Speed 4.5 m/s</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- DRAGGABLE SPLITTER -->
+        <div class="split-divider" id="split-divider" title="Drag to resize 3D / 2D split"></div>
+
+        <!-- 2D UV / TEXTURE VIEWPORT -->
+        <div class="viewport-pane" id="pane-2d">
+          <div class="pane-header">
+            <span class="pane-title">2D UV / Texture</span>
+            <div class="pane-controls">
+              <button class="vgui-btn active" id="grid-2d-btn" type="button">Grid</button>
+              <button class="vgui-btn" id="uv-2d-btn" type="button">UV Overlay</button>
+              <label class="vgui-btn" style="cursor:pointer;">
+                Load Texture...
+                <input type="file" id="load-texture-input" accept="image/*" style="display:none;" />
+              </label>
+              <button class="vgui-btn" id="reset-tex-btn" type="button">Reset Sample</button>
+            </div>
+          </div>
+          <div class="viewport-well">
+            <canvas id="viewport-2d" width="384" height="384"></canvas>
+            <div class="hud-overlay-top" id="hud-2d-top">Viewing: Final Diffuse (Paint directly on canvas!)</div>
+            <div class="hud-overlay-bottom">
+              <span id="cursor-2d-readout">XY: (0, 0) | 128×128</span>
+              <span id="seamless-2d-readout">Seamless Wrap: ON</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT DOCK: 4-TAB VGUI INSPECTOR -->
+      <aside class="right-dock">
+        <div class="tab-strip" id="inspector-tabs">
+          <button class="tab-btn active" data-tab="channels" type="button">Channels</button>
+          <button class="tab-btn" data-tab="layers" type="button">Layers</button>
+          <button class="tab-btn" data-tab="filters" type="button">Filters</button>
+          <button class="tab-btn" data-tab="export" type="button">Export</button>
+        </div>
+
+        <div class="tab-body">
+          <!-- TAB 1: IMAGE-TO-PBR CHANNELS -->
+          <div class="tab-panel" id="tab-channels">
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Height (from Luminosity)</span><span
+                  class="mono muted">R16</span></div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Contrast</span>
+                  <input type="range" id="hgt-contrast" class="vgui-slider" min="20" max="250" value="125" />
+                  <span class="param-val" id="hgt-contrast-val">1.25</span>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Detail Mix</span>
+                  <input type="range" id="hgt-detail" class="vgui-slider" min="0" max="100" value="65" />
+                  <span class="param-val" id="hgt-detail-val">65%</span>
+                </div>
+                <div class="param-inline">
+                  <label class="vgui-check"><input type="checkbox" id="hgt-invert" /> Invert Height</label>
+                  <span class="muted mono">R:0.30 G:0.59 B:0.11</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Normal (from Height)</span><span
+                  class="mono muted">RGB8</span></div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Strength</span>
+                  <input type="range" id="nrm-strength" class="vgui-slider" min="0" max="500" value="220" />
+                  <span class="param-val" id="nrm-strength-val">2.2</span>
+                </div>
+                <div class="param-inline">
+                  <label class="toolbar-label" for="nrm-kernel">Kernel:</label>
+                  <select id="nrm-kernel" class="vgui-select">
+                    <option value="sobel" selected>Sobel 3×3</option>
+                    <option value="scharr">Scharr 3×3</option>
+                  </select>
+                  <label class="vgui-check"><input type="checkbox" id="nrm-flip-y" /> Flip Y (DX)</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Roughness</span><span class="mono muted">ORM.G</span>
+              </div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Base Level</span>
+                  <input type="range" id="rgh-base" class="vgui-slider" min="0" max="100" value="58" />
+                  <span class="param-val" id="rgh-base-val">0.58</span>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Contrast</span>
+                  <input type="range" id="rgh-contrast" class="vgui-slider" min="20" max="250" value="110" />
+                  <span class="param-val" id="rgh-contrast-val">1.10</span>
+                </div>
+                <div class="param-inline">
+                  <label class="vgui-check"><input type="checkbox" id="rgh-invert" checked /> Invert
+                    (Dark=Rough)</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Metallic (Luma + Saturation)</span><span
+                  class="mono muted">ORM.B</span></div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Threshold</span>
+                  <input type="range" id="met-thresh" class="vgui-slider" min="0" max="100" value="54" />
+                  <span class="param-val" id="met-thresh-val">0.54</span>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Fuzziness</span>
+                  <input type="range" id="met-fuzz" class="vgui-slider" min="1" max="50" value="18" />
+                  <span class="param-val" id="met-fuzz-val">0.18</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Ambient Occlusion</span><span
+                  class="mono muted">ORM.R</span></div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Intensity</span>
+                  <input type="range" id="ao-intensity" class="vgui-slider" min="0" max="200" value="85" />
+                  <span class="param-val" id="ao-intensity-val">0.85</span>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Bias</span>
+                  <input type="range" id="ao-bias" class="vgui-slider" min="0" max="100" value="25" />
+                  <span class="param-val" id="ao-bias-val">0.25</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Emission (Luma Glow Mask)</span><span
+                  class="mono muted">RGB8</span></div>
+              <div class="card-body">
+                <div class="param-row">
+                  <span class="param-label">Threshold</span>
+                  <input type="range" id="emi-thresh" class="vgui-slider" min="30" max="100" value="82" />
+                  <span class="param-val" id="emi-thresh-val">0.82</span>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Strength</span>
+                  <input type="range" id="emi-strength" class="vgui-slider" min="0" max="300" value="150" />
+                  <span class="param-val" id="emi-strength-val">1.50</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: SUBSTANCE-STYLE LAYER STACK -->
+          <div class="tab-panel hidden" id="tab-layers">
+            <div class="param-inline" style="margin-bottom:6px;">
+              <select id="layer-blend" class="vgui-select" style="flex:1;">
+                <option>Blend: Normal</option>
+                <option>Blend: Multiply</option>
+                <option>Blend: Overlay</option>
+                <option>Blend: Height Max</option>
+                <option>Blend: Add (Emission)</option>
+              </select>
+              <span class="mono accent" id="layer-opacity-val">100%</span>
+            </div>
+            <div class="param-row" style="grid-template-columns: 54px 1fr 34px; margin-bottom:6px;">
+              <span class="param-label">Opacity</span>
+              <input type="range" id="layer-opacity" class="vgui-slider" min="0" max="100" value="100" />
+              <span class="param-val">1.0</span>
+            </div>
+            <div class="layer-list vgui-sunken" id="layer-list"></div>
+            <div class="layer-actions">
+              <button class="vgui-btn" id="add-paint-layer-btn" type="button">+Paint</button>
+              <button class="vgui-btn" id="add-fill-layer-btn" type="button">+Fill</button>
+              <button class="vgui-btn" id="add-mask-btn" type="button">+Mask</button>
+              <button class="vgui-btn" id="add-filter-layer-btn" type="button">+Filter</button>
+              <button class="vgui-btn" id="del-layer-btn" type="button">Del</button>
+            </div>
+          </div>
+
+          <!-- TAB 3: RETRO FILTERS -->
+          <div class="tab-panel hidden" id="tab-filters">
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Pixelizer</span><span class="mono muted">Retro
+                  Grid</span></div>
+              <div class="card-body">
+                <div class="param-inline">
+                  <label class="vgui-check"><input type="checkbox" id="flt-pixel-enable" /> Enable Pixelizer</label>
+                  <select id="flt-pixel-size" class="vgui-select">
+                    <option value="32">32 × 32</option>
+                    <option value="64" selected>64 × 64</option>
+                    <option value="96">96 × 96</option>
+                    <option value="128">128 × 128</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Indexed Color + Dithering</span><span
+                  class="mono muted">Quantize</span></div>
+              <div class="card-body">
+                <div class="param-inline">
+                  <label class="vgui-check"><input type="checkbox" id="flt-dither-enable" /> Enable Indexed</label>
+                  <select id="flt-palette" class="vgui-select">
+                    <option value="hl1" selected>HL1 Industrial (16)</option>
+                    <option value="ps1">PS1 Warm (32)</option>
+                    <option value="pico">PICO-8 Retro (16)</option>
+                    <option value="gb">GameBoy Olive (4)</option>
+                  </select>
+                </div>
+                <div class="param-inline" style="margin-top:4px;">
+                  <span class="param-label">Dither Mode</span>
+                  <select id="flt-dither-mode" class="vgui-select" style="flex:1;">
+                    <option value="none">None (Nearest)</option>
+                    <option value="bayer2">Bayer 2×2</option>
+                    <option value="bayer4" selected>Bayer 4×4</option>
+                    <option value="bayer8">Bayer 8×8</option>
+                    <option value="floyd">Floyd-Steinberg</option>
+                    <option value="atkinson">Atkinson</option>
+                    <option value="bluenoise">Blue Noise</option>
+                  </select>
+                </div>
+                <div class="param-row" style="margin-top:4px;">
+                  <span class="param-label">Dither Str</span>
+                  <input type="range" id="flt-dither-str" class="vgui-slider" min="0" max="100" value="55" />
+                  <span class="param-val" id="flt-dither-str-val">55%</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Texture Size Converter</span><span
+                  class="mono muted">Export Res</span></div>
+              <div class="card-body">
+                <div class="param-inline">
+                  <span class="param-label">Target Size</span>
+                  <select id="flt-tex-size" class="vgui-select">
+                    <option value="64">64 × 64</option>
+                    <option value="128" selected>128 × 128</option>
+                    <option value="256">256 × 256</option>
+                    <option value="512">512 × 512</option>
+                    <option value="1024">1024 × 1024</option>
+                    <option value="2048">2048 × 2048</option>
+                  </select>
+                  <select id="flt-resample" class="vgui-select">
+                    <option>Nearest</option>
+                    <option>Box</option>
+                    <option>Lanczos</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ UV Seam Dilation</span><span class="mono muted">Jump
+                  Flood</span></div>
+              <div class="card-body">
+                <div class="param-inline">
+                  <label class="vgui-check"><input type="checkbox" id="flt-dilation-enable" checked /> Edge Pad on
+                    Export</label>
+                </div>
+                <div class="param-row">
+                  <span class="param-label">Padding</span>
+                  <input type="range" id="flt-dilation-px" class="vgui-slider" min="0" max="32" value="8" />
+                  <span class="param-val" id="flt-dilation-px-val">8px</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 4: EXPORT (GODOT + BLENDER 4.4-4.8+ + PYTHON + .PBRB) -->
+          <div class="tab-panel hidden" id="tab-export">
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Export Targets</span><span class="mono muted">ORM +
+                  Engine</span></div>
+              <div class="card-body" style="display:flex; flex-direction:column; gap:4px;">
+                <label class="vgui-check"><input type="checkbox" id="exp-orm" checked /> Pack ORM Map (R=AO,
+                  G=Roughness, B=Metallic)</label>
+                <label class="vgui-check"><input type="checkbox" id="exp-godot" checked /> Godot 4.4–4.8+ (.tres
+                  StandardMaterial3D)</label>
+                <label class="vgui-check"><input type="checkbox" id="exp-blender" checked /> Blender 4.4–4.8+ (Python
+                  .py + .glb material)</label>
+                <label class="vgui-check"><input type="checkbox" id="exp-pbrb" checked /> Save Native Project (.pbrb ZIP
+                  + Zstd R16)</label>
+                <div class="param-inline" style="margin-top:4px;">
+                  <span class="param-label">Image Format</span>
+                  <select id="exp-img-fmt" class="vgui-select">
+                    <option value="png" selected>PNG (Lossless)</option>
+                    <option value="jpg">JPG (92%)</option>
+                    <option value="bmp">BMP (Uncompressed)</option>
+                  </select>
+                </div>
+                <div style="display:flex; gap:4px; margin-top:4px;">
+                  <button class="vgui-btn primary-action" id="export-now-btn" type="button" style="flex:1;">Export
+                    Material Pack</button>
+                  <button class="vgui-btn accent-btn" id="copy-code-btn" type="button">Copy Script</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="channel-card vgui-sunken">
+              <div class="card-header"><span class="card-title">▾ Live Output Preview</span><span
+                  class="mono muted">Generated</span></div>
+              <div class="card-body">
+                <div style="display:flex; gap:3px; margin-bottom:4px;">
+                  <button class="vgui-btn active" data-preview="blender" type="button">Blender 4.x .py</button>
+                  <button class="vgui-btn" data-preview="godot" type="button">Godot .tres</button>
+                  <button class="vgui-btn" data-preview="pbrb" type="button">.pbrb Manifest</button>
+                </div>
+                <pre class="code-preview vgui-deep" id="export-code-preview"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- ===================================================================
+         VIEW B: DESIGN & TECHNICAL SPECIFICATION DOCUMENT
+         =================================================================== -->
+    <section id="spec-view" class="hidden">
+      <div class="spec-container">
+        <article class="spec-card vgui-raised">
+          <h2>1. PBRBuddy — Vision, Aesthetic &amp; Scope</h2>
+          <p>
+            <strong>PBRBuddy</strong> is a fast native Rust desktop tool built specifically for <strong>retro 3D game
+              visuals</strong>.
+            Rather than trying to replace Substance Painter, it focuses on two jobs done extraordinarily well:
+          </p>
+          <ul>
+            <li><strong>Instant Texture-to-PBR Generation:</strong> Drop in one base texture (or a 3D model with its
+              texture) and extract <strong>Height (R16), Normal, Roughness, Metallic, AO, and Emission</strong> in real
+              time using luminosity, color-range masks, and sliders.</li>
+            <li><strong>Focused Retro Painting &amp; Finishing:</strong> Lightweight Substance-style layers,
+              Aseprite-style pixel tools, CC0 brush alpha stamps, Windows tablet pressure, seamless wrapping, UV
+              dilation, pixelizer, and indexed color dithering—wrapped in a crisp <strong>2003 Steam / Source
+                VGUI</strong> interface.</li>
+          </ul>
+        </article>
+
+        <article class="spec-card vgui-raised">
+          <h2>2. Visual Language &amp; Theme Tokens</h2>
+          <p>
+            All UI panels use <strong>0px corner radius</strong>, <strong>1px raised/sunken bevel borders</strong>,
+            compact 11px Tahoma/Consolas typography, and 1px dotted focus outlines.
+            A global <strong>Neutral Surround</strong> toggle locks both 2D and 3D viewport backgrounds to mid-gray
+            <code>#505050</code> so colored themes never skew color perception.
+          </p>
+          <div class="theme-swatches">
+            <div class="theme-chip vgui-sunken">
+              <strong>VGUI Classic (2003 Steam)</strong>
+              <div class="chip-bar"><span style="background:#4C5844"></span><span
+                  style="background:#3E4637"></span><span style="background:#889180"></span><span
+                  style="background:#C4B550"></span></div>
+              <span class="mono muted">#4C5844 / #3E4637 / #C4B550</span>
+            </div>
+            <div class="theme-chip vgui-sunken">
+              <strong>Neutral Dark</strong>
+              <div class="chip-bar"><span style="background:#2E2E2E"></span><span
+                  style="background:#232323"></span><span style="background:#4D4D4D"></span><span
+                  style="background:#68A0D8"></span></div>
+              <span class="mono muted">#2E2E2E / #232323 / #68A0D8</span>
+            </div>
+            <div class="theme-chip vgui-sunken">
+              <strong>Neutral Light (Win2K)</strong>
+              <div class="chip-bar"><span style="background:#D4D0C8"></span><span
+                  style="background:#C4C0B8"></span><span style="background:#FFFFFF"></span><span
+                  style="background:#2B5C9E"></span></div>
+              <span class="mono muted">#D4D0C8 / #F2F0EC / #2B5C9E</span>
+            </div>
+            <div class="theme-chip vgui-sunken">
+              <strong>Half-Life Amber</strong>
+              <div class="chip-bar"><span style="background:#2E2C28"></span><span
+                  style="background:#23211E"></span><span style="background:#575249"></span><span
+                  style="background:#E89228"></span></div>
+              <span class="mono muted">#2E2C28 / #171614 / #E89228</span>
+            </div>
+            <div class="theme-chip vgui-sunken">
+              <strong>Cobalt Slate</strong>
+              <div class="chip-bar"><span style="background:#384452"></span><span
+                  style="background:#2C3642"></span><span style="background:#64778C"></span><span
+                  style="background:#7CC4FA"></span></div>
+              <span class="mono muted">#384452 / #1E2630 / #7CC4FA</span>
+            </div>
+          </div>
+        </article>
+
+        <div class="spec-grid-2">
+          <article class="spec-card vgui-raised">
+            <h2>3. Viewport Controls &amp; Shortcuts</h2>
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Input / Hotkey</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono">MMB Drag / LMB (3D)</td>
+                  <td>Orbit 3D camera around model</td>
+                </tr>
+                <tr>
+                  <td class="mono">Shift + MMB Drag</td>
+                  <td>Pan 3D / 2D viewport</td>
+                </tr>
+                <tr>
+                  <td class="mono">Scroll (Orbit)</td>
+                  <td>Zoom camera smoothly</td>
+                </tr>
+                <tr>
+                  <td class="mono">Hold RMB + WASD / QE</td>
+                  <td>Godot-style First-Person Fly camera</td>
+                </tr>
+                <tr>
+                  <td class="mono">Hold RMB + Scroll</td>
+                  <td>Adjust First-Person Fly speed live</td>
+                </tr>
+                <tr>
+                  <td class="mono">1 – 8</td>
+                  <td>Channel Solo (Final, Diff, Hgt, Nrm, Rgh, Met, AO, Emi)</td>
+                </tr>
+                <tr>
+                  <td class="mono">Ctrl+Z / Ctrl+Y</td>
+                  <td>Dirty-tile Undo / Redo (64×64 tile snapshots)</td>
+                </tr>
+                <tr>
+                  <td class="mono">B / E / G / I</td>
+                  <td>Pixel Brush / Eraser / Flood Fill / Eyedropper</td>
+                </tr>
+              </tbody>
+            </table>
+          </article>
+
+          <article class="spec-card vgui-raised">
+            <h2>4. GPU Pipeline Architecture (Rust + wgpu)</h2>
+            <div class="pipeline-flow vgui-sunken">
+              <span class="pipe-node vgui-raised">1. Base Texture / .GLB</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node vgui-raised">2. Luma → R16 Height &amp; Channels</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node vgui-raised">3. Layer Stack + Brush Stamps</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node vgui-raised">4. Pixelizer &amp; Dither</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node vgui-raised">5. Jump-Flood UV Dilation</span>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node vgui-raised">6. 3D PBR + Exporters</span>
+            </div>
+            <ul>
+              <li><strong>R16 Height Internally:</strong> Avoids 8-bit normal stair-stepping when deriving Sobel/Scharr
+                normals.</li>
+              <li><strong>Reoriented Normal Mapping (RNM):</strong> Combines height-derived normals with
+                painted/imported normals without flattening detail.</li>
+              <li><strong>Dirty-Tile Undo:</strong> Only snapshots <code>64×64</code> tiles touched by a stroke.</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="spec-grid-2">
+          <article class="spec-card vgui-raised">
+            <h2>5. Custom <code>.pbrb</code> Format &amp; Engine Exports</h2>
+            <p>
+              <code>.pbrb</code> is a ZIP container holding <code>project.json</code>, Zstd-compressed raw channel
+              buffers (preserving 16-bit Height), and <code>preview.png</code>.
+            </p>
+            <pre class="spec-code vgui-deep">rust_crate_retro.pbrb (ZIP)
+├── project.json          # layers, sliders, palette, mesh ref, camera
+├── preview.png           # 256×256 thumbnail
+└── layers/
+    ├── base_diffuse.raw.zst
+    ├── base_height_r16.raw.zst
+    └── paint_01_mask.raw.zst</pre>
+            <h3>Direct Export Targets</h3>
+            <ul>
+              <li><strong>Image Maps:</strong> PNG / JPG / BMP (Diffuse, Normal, Height, Roughness, Metallic, AO,
+                Emission).</li>
+              <li><strong>ORM Packed:</strong> Single texture with <code>R=AO</code>, <code>G=Roughness</code>,
+                <code>B=Metallic</code>.
+              </li>
+              <li><strong>Blender 4.4–4.8+:</strong> <code>.py</code> Principled BSDF builder script (wires Diffuse,
+                Separate Color ORM, Normal Map, Emission, Closest/Linear interp) + optional <code>.glb</code>.</li>
+              <li><strong>Godot 4.4–4.8+:</strong> Pre-wired <code>.tres</code> <code>StandardMaterial3D</code> with ORM
+                &amp; Nearest/Linear filter flags.</li>
+            </ul>
+          </article>
+
+          <article class="spec-card vgui-raised">
+            <h2>6. Rust Workspace &amp; Swarm Build Plan</h2>
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Crate / Module</th>
+                  <th>Responsibility</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono">pbrb_core</td>
+                  <td>Project state, <code>.pbrb</code> ZIP/Zstd I/O, dirty-tile undo/redo, color palettes</td>
+                </tr>
+                <tr>
+                  <td class="mono">pbrb_gpu</td>
+                  <td><code>wgpu</code> compute passes: luma→PBR, Sobel/Scharr normal, pixelizer, dithering, JFA
+                    dilation</td>
+                </tr>
+                <tr>
+                  <td class="mono">pbrb_viewport3d</td>
+                  <td>Primitives, <code>gltf</code>/<code>tobj</code> loader, Godot-style orbit + RMB/WASD fly camera,
+                    PBR shader</td>
+                </tr>
+                <tr>
+                  <td class="mono">pbrb_paint</td>
+                  <td>Brush engine, CC0 procedural alphas, seamless wrap, Win32 <code>WM_POINTER</code> tablet pressure
+                  </td>
+                </tr>
+                <tr>
+                  <td class="mono">pbrb_export</td>
+                  <td>PNG/JPG/BMP writer, ORM packer, Blender 4.4–4.8+ <code>.py</code> + <code>.glb</code>, Godot
+                    <code>.tres</code>
+                  </td>
+                </tr>
+                <tr>
+                  <td class="mono">pbrb_ui</td>
+                  <td><code>eframe</code>/<code>egui</code> + <code>egui_dock</code> VGUI skin, 5 themes, split-screen +
+                    inspector tabs</td>
+                </tr>
+              </tbody>
+            </table>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         BOTTOM STATUS BAR
+         =================================================================== -->
+    <footer class="status-bar">
+      <div class="status-cell vgui-sunken" id="status-hint">Ready — Paint on the 2D canvas or tweak Channel sliders to
+        see live PBR updates.</div>
+      <div class="status-cell vgui-sunken mono" id="status-coords">XY: (64, 64)</div>
+      <div class="status-cell vgui-sunken mono" id="status-tool">Tool: Pixel | 1:Final</div>
+      <div class="status-cell vgui-sunken mono" id="status-canvas">128×128 | R16 | Nearest</div>
+      <div class="status-cell vgui-sunken mono" id="status-theme">Theme: vgui-classic</div>
+    </footer>
+  </div>
+
+  <script src="mockup.js"></script>
+</body>
+
+</html>
