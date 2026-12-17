@@ -1174,6 +1174,7 @@ pub struct ExtendedFilterOptions {
     pub noise_monochrome: bool,
     pub noise_seed: u32,
     pub use_active_palette_for_dither: bool,
+    pub dither_palette_id: Option<String>,
 }
 
 impl Default for ExtendedFilterOptions {
@@ -1201,6 +1202,7 @@ impl Default for ExtendedFilterOptions {
             noise_monochrome: true,
             noise_seed: 1,
             use_active_palette_for_dither: false,
+            dither_palette_id: None,
         }
     }
 }
@@ -1226,6 +1228,14 @@ impl ExtendedFilterOptions {
         self.emboss_strength = sanitize_f32(self.emboss_strength, d.emboss_strength, 0.0, 4.0);
         self.emboss_angle_deg = sanitize_f32(self.emboss_angle_deg, d.emboss_angle_deg, -360.0, 360.0);
         self.noise_amount = sanitize_f32(self.noise_amount, d.noise_amount, 0.0, 1.0);
+        if let Some(ref id) = self.dither_palette_id {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                self.dither_palette_id = None;
+            } else if trimmed.len() != id.len() {
+                self.dither_palette_id = Some(trimmed.to_string());
+            }
+        }
     }
 }
 
@@ -1419,6 +1429,7 @@ pub enum GodotTextureFilter {
 #[serde(default)]
 pub struct GodotMaterialSettings {
     pub use_packed_orm: bool,
+    pub auto_detect_paths: bool,
     pub cull_mode: GodotCullMode,
     pub shading_mode: GodotShadingMode,
     pub transparency: GodotTransparency,
@@ -1444,6 +1455,7 @@ impl Default for GodotMaterialSettings {
     fn default() -> Self {
         Self {
             use_packed_orm: true,
+            auto_detect_paths: true,
             cull_mode: GodotCullMode::Back,
             shading_mode: GodotShadingMode::PerPixel,
             transparency: GodotTransparency::Disabled,

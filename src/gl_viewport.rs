@@ -455,6 +455,59 @@ uniform int u_double_sided;
 
 out vec4 frag_color;
 
+vec3 srgb_to_linear(vec3 c) {{
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped / 12.92;
+    vec3 hi = pow((max(clamped, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
+    vec3 sel = step(vec3(0.04045), clamped);
+    return mix(lo, hi, sel);
+}}
+
+vec3 linear_to_srgb(vec3 c) {{
+    vec3 x = max(c, vec3(0.0));
+    vec3 lo = x * 12.92;
+    vec3 hi = 1.055 * pow(max(x, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    vec3 sel = step(vec3(0.0031308), x);
+    return clamp(mix(lo, hi, sel), 0.0, 1.0);
+}}
+
+vec3 aces_tonemap(vec3 x) {{
+    vec3 v = max(x, vec3(0.0));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+}}
+
+vec2 env_brdf_approx(float roughness, float ndotv) {{
+    vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}}
+
+vec3 sample_godot_sky(vec3 dir, float rough, float env_rot, vec3 light_dir, vec3 lc, float l_int) {{
+    float cs = cos(env_rot);
+    float sn = sin(env_rot);
+    vec3 rd = normalize(vec3(dir.x * cs - dir.z * sn, dir.y, dir.x * sn + dir.z * cs));
+
+    vec3 sky_top = vec3(0.1221, 0.1746, 0.2623);
+    vec3 sky_horizon = vec3(0.3763, 0.3864, 0.4072);
+    vec3 gnd_bottom = vec3(0.0331, 0.0242, 0.0160);
+
+    vec3 upper = mix(sky_horizon, sky_top, pow(max(rd.y, 1e-5), 0.15));
+    vec3 lower = mix(sky_horizon, gnd_bottom, pow(max(-rd.y, 1e-5), 0.20));
+    float upper_sel = step(0.0, rd.y);
+    vec3 sharp_sky = mix(lower, upper, upper_sel);
+
+    vec3 hemi_sky = mix(vec3(0.115, 0.112, 0.118), vec3(0.210, 0.245, 0.310), clamp(rd.y * 0.5 + 0.5, 0.0, 1.0));
+    float az = mix(clamp(0.92 + 0.12 * rd.x + 0.08 * rd.z, 0.78, 1.12), 1.0, rough);
+    vec3 sky_col = mix(sharp_sky, hemi_sky, rough * 0.70) * az;
+
+    float sun_dot = max(dot(dir, light_dir), 0.0);
+    float sun_exp = mix(96.0, 3.0, rough);
+    float sun_glow = pow(max(sun_dot, 1e-5), sun_exp) * mix(0.55, 0.04, rough) * l_int;
+    return sky_col + lc * sun_glow;
+}}
+
 void main() {{
     vec2 uv = v_uv * u_tiling;
     vec3 diff = texture(u_diffuse, uv).rgb;
@@ -528,28 +581,52 @@ void main() {{
         view_dir = (ve_len > 1e-6) ? (to_eye / ve_len) : u_ortho_view_dir;
     }}
 
+    vec3 albedo_lin = srgb_to_linear(diff);
+    vec3 emi_lin = srgb_to_linear(emi);
+    float intensity = max(u_light_intensity, 0.0);
+    vec3 lc = srgb_to_linear(clamp(u_light_color, 0.0, 1.0)) * max(u_light_color, vec3(1.0));
+
     float ndotl = max(dot(world_n, u_light_dir), 0.0);
+    float ndotv = max(dot(world_n, view_dir), 0.001);
     vec3 h_raw = u_light_dir + view_dir;
     float h_len = length(h_raw);
     vec3 h_vec = (h_len > 1e-6) ? (h_raw / h_len) : world_n;
     float ndoth = max(dot(world_n, h_vec), 0.0);
+    float vdoth = max(dot(view_dir, h_vec), 0.0);
 
-    float shininess = 4.0 + (1.0 - rough) * (1.0 - rough) * 90.0;
-    float spec_pow = (ndoth > 0.0 ? pow(ndoth, shininess) : 0.0) * (0.15 + (1.0 - rough) * 0.85);
+    float pi = 3.14159265;
+    float a = rough * rough;
+    float a2 = max(a * a, 0.0001);
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    float d_term = a2 / max(pi * denom * denom, 1e-6);
 
-    float diff_weight = 1.0 - metal * 0.78;
-    vec3 env_dir = normalize(vec3(cos(u_env_rotation), 0.45, sin(u_env_rotation)));
-    float env_fill = 0.7 + 0.3 * dot(world_n, env_dir);
-    float amb = u_ambient_strength * env_fill * ao;
-    float intensity = max(u_light_intensity, 0.0);
-    vec3 lc = u_light_color;
+    float ggx_v = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    float ggx_l = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    float vis = 0.5 / max(ggx_v + ggx_l, 1e-5);
 
-    float spec_base = spec_pow * 1.4 * intensity;
-    vec3 spec_col = (vec3(0.04) * (1.0 - metal) + diff * metal) * spec_base * lc;
+    vec3 f0 = mix(vec3(0.04), albedo_lin, metal);
+    vec3 fresnel = f0 + (1.0 - f0) * pow(max(1.0 - vdoth, 0.0), 5.0);
+    vec3 k_d = (1.0 - fresnel) * (1.0 - metal);
 
-    float lit_term = amb + ndotl * 0.92 * ao * intensity;
-    vec3 rgb = (diff * diff_weight * lit_term * lc + spec_col + emi) * max(u_exposure, 0.05);
-    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    vec3 direct_brdf = k_d * (albedo_lin / pi) + vec3(d_term * vis) * fresnel;
+    vec3 direct_lit = direct_brdf * lc * (intensity * pi) * ndotl;
+
+    vec3 refl_dir = reflect(-view_dir, world_n);
+    vec3 spec_env = sample_godot_sky(refl_dir, rough, u_env_rotation, u_light_dir, lc, intensity);
+    vec3 diff_env = sample_godot_sky(world_n, 1.0, u_env_rotation, u_light_dir, lc, intensity);
+
+    vec2 brdf_ab = env_brdf_approx(rough, ndotv);
+    float spec_ao = clamp(pow(max(ndotv + ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    vec3 spec_ibl = spec_env * (f0 * brdf_ab.x + brdf_ab.y) * spec_ao;
+
+    vec3 f_ibl = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(max(1.0 - ndotv, 0.0), 5.0);
+    vec3 kd_ibl = (1.0 - f_ibl) * (1.0 - metal);
+    vec3 diff_ibl = kd_ibl * albedo_lin * diff_env * ao;
+
+    float env_energy = max(u_ambient_strength, 0.0) * (1.0 / 0.24);
+    vec3 hdr = (direct_lit + (diff_ibl + spec_ibl) * env_energy + emi_lin) * max(u_exposure, 0.05);
+    vec3 mapped = linear_to_srgb(aces_tonemap(hdr));
+    frag_color = vec4(mapped, 1.0);
 }}
 "
     );

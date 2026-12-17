@@ -6,7 +6,8 @@ use eframe::egui;
 
 use crate::export::{
     export_blender_py_with_options, export_glb_with_options, export_godot_tres_with_options,
-    export_texture_set_with_options, sanitize_asset_name, ExportReport, ImageExportFormat,
+    export_texture_set_with_options, resolve_godot_export_prefix, sanitize_asset_name,
+    ExportReport, ImageExportFormat,
 };
 use crate::project::{save_project, PbrProject};
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
@@ -621,6 +622,11 @@ impl ExportUiState {
             ExportTargetKind::GodotTres => {
                 let mut combined =
                     export_texture_set_with_options(dir, asset_name, maps, fmt, mask, options)?;
+                let effective_prefix = resolve_godot_export_prefix(
+                    dir,
+                    godot_res_prefix,
+                    options.godot.auto_detect_paths,
+                );
                 let tres_path = dir.join(format!("{safe_asset}.tres"));
                 let tres_rep = export_godot_tres_with_options(
                     &tres_path,
@@ -628,7 +634,7 @@ impl ExportUiState {
                     params,
                     fmt,
                     nearest_filter,
-                    godot_res_prefix,
+                    &effective_prefix,
                     mask,
                     options,
                 )?;
@@ -665,6 +671,11 @@ impl ExportUiState {
                 let mut combined =
                     export_texture_set_with_options(dir, asset_name, maps, fmt, mask, options)?;
 
+                let effective_prefix = resolve_godot_export_prefix(
+                    dir,
+                    godot_res_prefix,
+                    options.godot.auto_detect_paths,
+                );
                 let tres_path = dir.join(format!("{safe_asset}.tres"));
                 let tres_rep = export_godot_tres_with_options(
                     &tres_path,
@@ -672,7 +683,7 @@ impl ExportUiState {
                     params,
                     fmt,
                     nearest_filter,
-                    godot_res_prefix,
+                    &effective_prefix,
                     mask,
                     options,
                 )?;
@@ -1173,6 +1184,36 @@ pub fn render_export_tab(
                 changed |= ui
                     .checkbox(&mut g.use_packed_orm, "Pack ORM Texture (vs Separate Maps)")
                     .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut g.auto_detect_paths,
+                        "Auto-detect Godot res:// / Relative Paths",
+                    )
+                    .on_hover_text(
+                        "Automatically uses the exact res:// path if exporting inside a Godot project, or portable relative sibling paths otherwise.",
+                    )
+                    .changed();
+                if g.auto_detect_paths {
+                    let active_hint = match state.export_dir_path() {
+                        Some(dir) => {
+                            let resolved =
+                                resolve_godot_export_prefix(&dir, godot_res_prefix, true);
+                            if resolved.is_empty() {
+                                "Active path: relative sibling files (portable folder)"
+                                    .to_string()
+                            } else {
+                                format!("Active path: {resolved}/")
+                            }
+                        }
+                        None => "Active path: auto on export (res:// if inside Godot project, else relative)"
+                            .to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(active_hint)
+                            .small()
+                            .color(pal.text_muted),
+                    );
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Shading:");

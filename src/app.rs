@@ -467,6 +467,102 @@ pub fn apply_substance_opacity_angle_drag(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDiscardAction {
+    CloseApp,
+    NewProject,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PerfStats {
+    pub last_frame_at: Option<Instant>,
+    pub smoothed_fps: f32,
+    pub smoothed_frame_ms: f32,
+    pub smoothed_cpu_ms: f32,
+    pub last_pbr_ms: f32,
+    pub last_pbr_partial: bool,
+    pub frame_count: u64,
+}
+
+impl PerfStats {
+    /// Records a frame's UI/CPU work duration and optional inter-frame delta.
+    ///
+    /// Reactive idle gaps (`dt >= 0.25s`) are ignored when smoothing FPS so
+    /// pausing input does not falsely pull active FPS down toward zero.
+    pub fn record_frame_timing(&mut self, dt_secs: Option<f32>, cpu_ms: f32) {
+        self.frame_count = self.frame_count.saturating_add(1);
+        const ALPHA: f32 = 0.18;
+
+        if cpu_ms.is_finite() && cpu_ms >= 0.0 {
+            if self.smoothed_cpu_ms <= 0.0 {
+                self.smoothed_cpu_ms = cpu_ms;
+            } else {
+                self.smoothed_cpu_ms += (cpu_ms - self.smoothed_cpu_ms) * ALPHA;
+            }
+        }
+
+        if let Some(dt) = dt_secs {
+            if dt.is_finite() && dt > 1e-5 && dt < 0.25 {
+                let inst_fps = (1.0 / dt).min(999.0);
+                let inst_ms = dt * 1000.0;
+                if self.smoothed_fps <= 0.0 {
+                    self.smoothed_fps = inst_fps;
+                    self.smoothed_frame_ms = inst_ms;
+                } else {
+                    self.smoothed_fps += (inst_fps - self.smoothed_fps) * ALPHA;
+                    self.smoothed_frame_ms += (inst_ms - self.smoothed_frame_ms) * ALPHA;
+                }
+            }
+        }
+    }
+
+    /// Records the most recent PBR map recomputation duration in milliseconds.
+    pub fn record_pbr_ms(&mut self, ms: f32, partial: bool) {
+        if ms.is_finite() && ms >= 0.0 {
+            self.last_pbr_ms = ms;
+            self.last_pbr_partial = partial;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryBreakdown {
+    pub layers_bytes: usize,
+    pub maps_bytes: usize,
+    pub undo_bytes: usize,
+}
+
+impl MemoryBreakdown {
+    pub fn total_bytes(&self) -> usize {
+        self.layers_bytes
+            .saturating_add(self.maps_bytes)
+            .saturating_add(self.undo_bytes)
+    }
+}
+
+fn pbr_maps_memory_bytes(m: &PbrMaps) -> usize {
+    m.diffuse
+        .len()
+        .saturating_add(m.height_map.len().saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(m.normal.len().saturating_mul(std::mem::size_of::<[f32; 3]>()))
+        .saturating_add(m.roughness.len().saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(m.metallic.len().saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(m.ao.len().saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(m.emission.len().saturating_mul(std::mem::size_of::<[f32; 3]>()))
+}
+
+pub fn format_mem_bytes(bytes: usize) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1}MB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{:.0}KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 pub struct PbrBuddyApp {
     pub project_name: String,
     pub project_path: Option<PathBuf>,
@@ -581,6 +677,11 @@ pub struct PbrBuddyApp {
     pub capturing_action: Option<ControlAction>,
     pub show_overview_modal: bool,
     pub is_fullscreen: bool,
+    pub recent_colors: Vec<[u8; 4]>,
+    pub dither_palette_search: String,
+    pub pending_discard_action: Option<PendingDiscardAction>,
+    allow_close_without_save: bool,
+    dragging_compare_split: bool,
 
     renaming_layer_idx: Option<usize>,
     rename_layer_buf: String,
@@ -596,6 +697,7 @@ pub struct PbrBuddyApp {
     last_3d_render_size: [u32; 2],
     pub last_mesh_warnings: Vec<String>,
     pub status_hint: String,
+    pub perf_stats: PerfStats,
 }
 
 impl Default for PbrBuddyApp {
@@ -785,6 +887,11 @@ impl PbrBuddyApp {
             capturing_action: None,
             show_overview_modal: false,
             is_fullscreen: false,
+            recent_colors: vec![fg_color, [0x3A, 0x42, 0x34, 255]],
+            dither_palette_search: String::new(),
+            pending_discard_action: None,
+            allow_close_without_save: false,
+            dragging_compare_split: false,
 
             renaming_layer_idx: None,
             rename_layer_buf: String::new(),
@@ -801,6 +908,7 @@ impl PbrBuddyApp {
             last_mesh_warnings: Vec::new(),
             status_hint: "Ready — Paint on the 2D canvas or tweak PBR Gen sliders for live updates."
                 .to_string(),
+            perf_stats: PerfStats::default(),
         }
     }
 
@@ -853,6 +961,57 @@ impl PbrBuddyApp {
 
     /// Opens a `.pbrb` project, base texture image, or 3D model passed on the command line
     /// (e.g. from Windows file association or drag-onto-exe).
+    /// Opens or imports any supported file dropped onto the PBRBuddy window
+    /// (`.pbrb` project, `.png`/`.jpg`/`.bmp` texture, `.obj`/`.glb`/`.gltf` mesh, `.gpl`/`.hex`/`.pal` palette).
+    pub fn import_dropped_path(
+        &mut self,
+        path: &Path,
+        ctx: Option<&egui::Context>,
+    ) -> Result<String, String> {
+        if !path.is_file() {
+            return Err(format!("Dropped path is not a file: '{}'", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "pbrb" => {
+                self.load_project_from_path(path, ctx)?;
+                Ok(self.status_hint.clone())
+            }
+            "png" | "jpg" | "jpeg" | "bmp" => {
+                self.import_base_texture_from_path(path, false)?;
+                Ok(self.status_hint.clone())
+            }
+            "obj" | "glb" | "gltf" => {
+                self.import_model_from_path(path)?;
+                Ok(self.status_hint.clone())
+            }
+            "gpl" | "hex" | "pal" => {
+                let pal = crate::palette::import_palette_from_path(path)?;
+                let name = pal.name.clone();
+                let count = pal.colors.len();
+                let id = self.palette_library.add_imported_palette(pal);
+                self.palette_library.select_palette(&id);
+                self.palette_ui.selected_swatch = None;
+                self.palette_ui.rename_active = false;
+                self.mark_project_dirty();
+                if self.extended_filters.use_active_palette_for_dither
+                    || self.extended_filters.dither_palette_id.is_some()
+                {
+                    self.sync_dither_palette_from_library();
+                    self.mark_maps_dirty();
+                }
+                let msg = format!("Imported palette '{name}' ({count} colors).");
+                self.status_hint = msg.clone();
+                Ok(msg)
+            }
+            _ => Err(format!("Unsupported dropped file type '.{ext}'")),
+        }
+    }
+
     pub fn open_startup_path(&mut self, path: &Path, ctx: Option<&egui::Context>) {
         if !path.is_file() {
             self.status_hint = format!("Startup file not found: '{}'.", path.display());
@@ -1080,6 +1239,10 @@ impl PbrBuddyApp {
     pub fn set_fg_color(&mut self, rgba: [u8; 4]) {
         self.fg_color = rgba;
         self.paint_material.color = rgba;
+        self.recent_colors
+            .retain(|c| c[0] != rgba[0] || c[1] != rgba[1] || c[2] != rgba[2]);
+        self.recent_colors.insert(0, rgba);
+        self.recent_colors.truncate(8);
     }
 
     pub fn swap_fg_bg(&mut self) {
@@ -1217,10 +1380,29 @@ impl PbrBuddyApp {
             || (e.noise_enabled && e.noise_amount > 0.0)
     }
 
+    pub fn resolve_dither_palette_colors(&self) -> Option<Vec<[u8; 3]>> {
+        if self.extended_filters.use_active_palette_for_dither {
+            Some(self.palette_library.active_palette().colors.clone())
+        } else if let Some(ref id) = self.extended_filters.dither_palette_id {
+            self.palette_library
+                .palette_by_id(id)
+                .map(|p| p.colors.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn sync_dither_palette_from_library(&mut self) {
         if self.extended_filters.use_active_palette_for_dither {
             let colors = self.palette_library.active_palette().colors.clone();
             self.retro_filters.palette = PalettePreset::Custom(colors);
+        } else if let Some(ref id) = self.extended_filters.dither_palette_id.clone() {
+            if let Some(pal) = self.palette_library.palette_by_id(id) {
+                self.retro_filters.palette = PalettePreset::Custom(pal.colors.clone());
+            } else {
+                self.extended_filters.dither_palette_id = None;
+                self.retro_filters.palette = PalettePreset::Hl1;
+            }
         }
     }
 
@@ -1269,8 +1451,8 @@ impl PbrBuddyApp {
             let mut flt = self.retro_filters.clone();
             flt.target_size = None;
             flt.seamless_wrap = self.seamless_paint;
-            if self.extended_filters.use_active_palette_for_dither {
-                flt.palette = PalettePreset::Custom(self.palette_library.active_palette().colors.clone());
+            if let Some(colors) = self.resolve_dither_palette_colors() {
+                flt.palette = PalettePreset::Custom(colors);
             }
             let (filtered_diff, fw, fh) =
                 apply_retro_filters(&diff, maps.width, maps.height, &flt);
@@ -1361,6 +1543,8 @@ impl PbrBuddyApp {
         {
             return;
         }
+        let pbr_start = Instant::now();
+        let mut was_partial = false;
         self.proxy_maps = None;
         self.pending_full_res_recompute = None;
 
@@ -1380,6 +1564,7 @@ impl PbrBuddyApp {
                     self.dirty_2d_rect = None;
                     self.dirty_3d_rect = None;
                 } else if updated[2] > 0 && updated[3] > 0 {
+                    was_partial = true;
                     if !(self.dirty_2d_tex && self.dirty_2d_rect.is_none()) {
                         self.dirty_2d_rect = Self::union_opt_rect(self.dirty_2d_rect, updated);
                     }
@@ -1418,6 +1603,8 @@ impl PbrBuddyApp {
         self.dirty_2d_tex = true;
         self.dirty_3d_tex = true;
         self.maps_version = self.maps_version.wrapping_add(1);
+        self.perf_stats
+            .record_pbr_ms(pbr_start.elapsed().as_secs_f32() * 1000.0, was_partial);
     }
 
     pub fn recompute_maps_if_needed(&mut self) {
@@ -1427,7 +1614,10 @@ impl PbrBuddyApp {
 
         if self.dirty_maps {
             if self.dragging_slider && is_large && self.dirty_maps_rect.is_none() {
+                let pbr_start = Instant::now();
                 self.proxy_maps = Some(self.compute_proxy_maps());
+                self.perf_stats
+                    .record_pbr_ms(pbr_start.elapsed().as_secs_f32() * 1000.0, true);
                 self.pending_full_res_recompute = Some(Instant::now());
                 self.dirty_maps = false;
                 self.dirty_2d_tex = true;
@@ -1449,6 +1639,34 @@ impl PbrBuddyApp {
             if ts.elapsed() >= Duration::from_millis(120) {
                 self.recompute_maps_full_now();
             }
+        }
+    }
+
+    /// Returns approximate live memory usage across layer pixel buffers,
+    /// derived PBR map buffers, and undo/redo history.
+    pub fn memory_breakdown(&self) -> MemoryBreakdown {
+        let mut layers_bytes = 0usize;
+        for l in &self.layers.layers {
+            layers_bytes = layers_bytes.saturating_add(l.rgba.len());
+            if let Some(ref mask) = l.mask {
+                layers_bytes = layers_bytes.saturating_add(mask.len());
+            }
+            if let Some(ref ov) = l.base_overrides {
+                layers_bytes = layers_bytes
+                    .saturating_add(ov.height.as_ref().map_or(0, Vec::len))
+                    .saturating_add(ov.normal.as_ref().map_or(0, Vec::len))
+                    .saturating_add(ov.orm.as_ref().map_or(0, Vec::len))
+                    .saturating_add(ov.emission.as_ref().map_or(0, Vec::len));
+            }
+        }
+        let maps_bytes = pbr_maps_memory_bytes(&self.cached_maps)
+            .saturating_add(self.proxy_maps.as_ref().map_or(0, pbr_maps_memory_bytes))
+            .saturating_add(self.uv_checker_maps.as_ref().map_or(0, pbr_maps_memory_bytes));
+        let undo_bytes = self.history.approx_memory_bytes();
+        MemoryBreakdown {
+            layers_bytes,
+            maps_bytes,
+            undo_bytes,
         }
     }
 
@@ -1487,6 +1705,14 @@ impl PbrBuddyApp {
         self.status_hint = format!("3D mesh set to primitive: {prim:?}.");
     }
 
+    pub fn request_new_project_with_guard(&mut self) {
+        if self.dirty_project {
+            self.pending_discard_action = Some(PendingDiscardAction::NewProject);
+        } else {
+            self.action_new_project();
+        }
+    }
+
     fn action_new_project(&mut self) {
         let (w, h) = self.preferences.general.default_canvas_size;
         let w = w.clamp(1, 4096);
@@ -1522,6 +1748,8 @@ impl PbrBuddyApp {
         self.brush_adjust_drag = None;
         self.renaming_layer_idx = None;
         self.last_selected_layer_idx = self.layers.selected_index;
+        self.pending_discard_action = None;
+        self.dither_palette_search.clear();
         self.last_stroke_end_pt = None;
         self.brush_adjust_drag = None;
         self.resize_target_w = w;
@@ -1911,7 +2139,9 @@ impl PbrBuddyApp {
                     .handle_dialog_result(&mut self.palette_library, res);
                 if changed {
                     self.mark_project_dirty();
-                    if self.extended_filters.use_active_palette_for_dither {
+                    if self.extended_filters.use_active_palette_for_dither
+                        || self.extended_filters.dither_palette_id.is_some()
+                    {
                         self.sync_dither_palette_from_library();
                         self.mark_maps_dirty();
                     }
@@ -2798,7 +3028,7 @@ impl PbrBuddyApp {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui.button("New Project").clicked() {
-                            self.action_new_project();
+                            self.request_new_project_with_guard();
                             ui.close_menu();
                         }
                         if ui.button("Open .pbrb...").clicked() {
@@ -3191,18 +3421,18 @@ impl PbrBuddyApp {
                         ui.separator();
 
                         let tools = [
-                            (BrushTool::PixelHard, "Pixel"),
-                            (BrushTool::Soft, "Soft"),
-                            (BrushTool::AlphaStamp, "Alpha"),
-                            (BrushTool::Eraser, "Eraser"),
-                            (BrushTool::Mask, "Mask"),
-                            (BrushTool::FloodFill, "Fill"),
-                            (BrushTool::Eyedropper, "Picker"),
-                            (BrushTool::Line, "Line"),
-                            (BrushTool::Rect, "Rect"),
-                            (BrushTool::Ellipse, "Ellipse"),
-                            (BrushTool::Smudge, "Smudge"),
-                            (BrushTool::Gradient, "Grad"),
+                            (BrushTool::PixelHard, "Pixel", "Pixel Brush (B)"),
+                            (BrushTool::Soft, "Soft", "Soft Airbrush (S)"),
+                            (BrushTool::AlphaStamp, "Alpha", "Alpha Stamp (A)"),
+                            (BrushTool::Eraser, "Eraser", "Eraser (E)"),
+                            (BrushTool::Mask, "Mask", "Mask Brush (M)"),
+                            (BrushTool::FloodFill, "Fill", "Flood Fill Bucket (G)"),
+                            (BrushTool::Eyedropper, "Picker", "Eyedropper (I / Alt+Click)"),
+                            (BrushTool::Line, "Line", "Straight Line (L)"),
+                            (BrushTool::Rect, "Rect", "Rectangle (U)"),
+                            (BrushTool::Ellipse, "Ellipse", "Ellipse (O)"),
+                            (BrushTool::Smudge, "Smudge", "Smudge Blend (J)"),
+                            (BrushTool::Gradient, "Grad", "Linear Gradient (K)"),
                         ];
                         let (cols, _cell_w) =
                             adaptive_grid_columns(ui.available_width(), 52.0, 3, 3.0);
@@ -3211,8 +3441,9 @@ impl PbrBuddyApp {
                             .min_col_width(0.0)
                             .spacing(Vec2::new(3.0, 3.0))
                             .show(ui, |ui| {
-                                for (idx, (tool, lbl)) in tools.iter().enumerate() {
+                                for (idx, (tool, lbl, tip)) in tools.iter().enumerate() {
                                     if vgui_button(ui, lbl, self.active_tool == *tool, pal)
+                                        .on_hover_text(*tip)
                                         .clicked()
                                     {
                                         self.finish_active_stroke();
@@ -3227,64 +3458,108 @@ impl PbrBuddyApp {
 
                     ui.add_space(4.0);
 
-                    // 1b. Brush Dynamics & Symmetry
+                    // 1b. Brush Dynamics & Symmetry (collapsible, collapsed by default to keep Color & Palette above the fold)
                     vgui_panel_frame(pal, true).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("BRUSH DYNAMICS")
-                                .strong()
-                                .color(pal.accent),
-                        );
-                        ui.separator();
+                        let dyn_id = ui.make_persistent_id("left_brush_dynamics_sec");
+                        let mut dyn_state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                dyn_id,
+                                false,
+                            );
                         ui.horizontal(|ui| {
-                            ui.label("Hard");
-                            ui.add(egui::Slider::new(
-                                &mut self.brush_options.hardness,
-                                0.05..=1.0,
-                            ));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Space");
-                            ui.add(egui::Slider::new(
-                                &mut self.brush_options.spacing,
-                                0.1..=2.0,
-                            ));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("JitPos");
-                            ui.add(egui::Slider::new(
-                                &mut self.brush_options.jitter_pos,
-                                0.0..=2.0,
-                            ));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("JitSz");
-                            ui.add(egui::Slider::new(
-                                &mut self.brush_options.jitter_size,
-                                0.0..=1.0,
-                            ));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Angle");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.brush_options.alpha_rotation_deg,
-                                    -180.0..=180.0,
+                            let glyph = if dyn_state.is_open() { "[-]" } else { "[+]" };
+                            if vgui_button(ui, glyph, false, pal).clicked() {
+                                dyn_state.toggle(ui);
+                            }
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new("BRUSH DYNAMICS")
+                                            .strong()
+                                            .color(pal.accent),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 )
-                                .suffix("°"),
-                            );
+                                .clicked()
+                            {
+                                dyn_state.toggle(ui);
+                            }
+                            if !dyn_state.is_open() {
+                                let mut summary = format!("H:{:.0}%", self.brush_options.hardness * 100.0);
+                                if self.brush_options.symmetry_x {
+                                    summary.push_str(" | SymX");
+                                }
+                                if self.brush_options.symmetry_y {
+                                    summary.push_str(" | SymY");
+                                }
+                                if self.brush_options.symmetry_radial > 1 {
+                                    summary.push_str(&format!(
+                                        " | R{}",
+                                        self.brush_options.symmetry_radial
+                                    ));
+                                }
+                                ui.label(
+                                    egui::RichText::new(summary)
+                                        .monospace()
+                                        .small()
+                                        .color(pal.text_muted),
+                                );
+                            }
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.brush_options.follow_stroke, "Follow Stroke");
-                            ui.checkbox(&mut self.brush_options.shape_filled, "Filled Shape");
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.brush_options.symmetry_x, "Sym X");
-                            ui.checkbox(&mut self.brush_options.symmetry_y, "Sym Y");
-                            ui.label("Rad");
-                            ui.add(
-                                egui::DragValue::new(&mut self.brush_options.symmetry_radial)
-                                    .range(1..=16),
-                            );
+                        dyn_state.show_body_unindented(ui, |ui| {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Hard");
+                                ui.add(egui::Slider::new(
+                                    &mut self.brush_options.hardness,
+                                    0.05..=1.0,
+                                ));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Space");
+                                ui.add(egui::Slider::new(
+                                    &mut self.brush_options.spacing,
+                                    0.1..=2.0,
+                                ));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("JitPos");
+                                ui.add(egui::Slider::new(
+                                    &mut self.brush_options.jitter_pos,
+                                    0.0..=2.0,
+                                ));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("JitSz");
+                                ui.add(egui::Slider::new(
+                                    &mut self.brush_options.jitter_size,
+                                    0.0..=1.0,
+                                ));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Angle");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.brush_options.alpha_rotation_deg,
+                                        -180.0..=180.0,
+                                    )
+                                    .suffix("°"),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.brush_options.follow_stroke, "Follow Stroke");
+                                ui.checkbox(&mut self.brush_options.shape_filled, "Filled Shape");
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.brush_options.symmetry_x, "Sym X");
+                                ui.checkbox(&mut self.brush_options.symmetry_y, "Sym Y");
+                                ui.label("Rad");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.brush_options.symmetry_radial)
+                                        .range(1..=16),
+                                );
+                            });
                         });
                     });
 
@@ -3292,20 +3567,31 @@ impl PbrBuddyApp {
 
                     // 2. Color & Tag-Based Palette Library
                     vgui_panel_frame(pal, true).show(ui, |ui| {
+                        let fg_hex = format!(
+                            "#{:02X}{:02X}{:02X}",
+                            self.fg_color[0], self.fg_color[1], self.fg_color[2]
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new("COLOR & PALETTE")
                                     .strong()
                                     .color(pal.accent),
                             );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "#{:02X}{:02X}{:02X}",
-                                    self.fg_color[0], self.fg_color[1], self.fg_color[2]
-                                ))
-                                .monospace()
-                                .color(pal.text_main),
-                            );
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&fg_hex)
+                                            .monospace()
+                                            .color(pal.text_main),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Click to copy FG hex")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(fg_hex.clone());
+                                self.status_hint = format!("Copied {fg_hex} to clipboard.");
+                            }
                         });
                         ui.separator();
 
@@ -3328,10 +3614,56 @@ impl PbrBuddyApp {
                             if ui.color_edit_button_srgba(&mut bg_c).changed() {
                                 self.bg_color = [bg_c.r(), bg_c.g(), bg_c.b(), bg_c.a()];
                             }
-                            if vgui_button(ui, "Swap", false, pal).clicked() {
+                            if vgui_button(ui, "Swap", false, pal)
+                                .on_hover_text("Swap FG / BG Colors (X)")
+                                .clicked()
+                            {
                                 self.swap_fg_bg();
                             }
                         });
+
+                        if !self.recent_colors.is_empty() {
+                            ui.add_space(2.0);
+                            let recent_snap = self.recent_colors.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Recent:")
+                                        .small()
+                                        .color(pal.text_muted),
+                                );
+                                for rc in recent_snap {
+                                    let (rr, rresp) =
+                                        ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        Rounding::ZERO,
+                                        Color32::from_rgb(rc[0], rc[1], rc[2]),
+                                    );
+                                    let border_c = if self.fg_color[0..3] == rc[0..3] {
+                                        pal.accent_bright
+                                    } else if rresp.hovered() {
+                                        pal.bevel_light
+                                    } else {
+                                        pal.bevel_dark
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rr,
+                                        Rounding::ZERO,
+                                        Stroke::new(1.0_f32, border_c),
+                                    );
+                                    if rresp.clicked() {
+                                        self.set_fg_color(rc);
+                                    }
+                                    if rresp.middle_clicked() || rresp.secondary_clicked() {
+                                        self.bg_color = rc;
+                                    }
+                                    rresp.on_hover_text(format!(
+                                        "Recent #{:02X}{:02X}{:02X} (LMB: FG, RMB: BG)",
+                                        rc[0], rc[1], rc[2]
+                                    ));
+                                }
+                            });
+                        }
 
                         ui.add_space(3.0);
                         let outcome = crate::ui_palette::render_palette_panel(
@@ -3352,7 +3684,9 @@ impl PbrBuddyApp {
                         }
                         if outcome.palette_changed {
                             self.mark_project_dirty();
-                            if self.extended_filters.use_active_palette_for_dither {
+                            if self.extended_filters.use_active_palette_for_dither
+                                || self.extended_filters.dither_palette_id.is_some()
+                            {
                                 self.sync_dither_palette_from_library();
                                 self.mark_maps_dirty();
                             }
@@ -3361,96 +3695,117 @@ impl PbrBuddyApp {
 
                     ui.add_space(4.0);
 
-                    // 3. Brush Alphas (6 CC0 + Import PNG)
+                    // 3. Brush Alphas (6 CC0 + Import PNG, collapsible)
                     vgui_panel_frame(pal, true).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("BRUSH ALPHAS")
-                                    .strong()
-                                    .color(pal.accent),
+                        let alpha_id = ui.make_persistent_id("left_brush_alphas_sec");
+                        let mut alpha_state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                alpha_id,
+                                true,
                             );
+                        ui.horizontal_wrapped(|ui| {
+                            let glyph = if alpha_state.is_open() { "[-]" } else { "[+]" };
+                            if vgui_button(ui, glyph, false, pal).clicked() {
+                                alpha_state.toggle(ui);
+                            }
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new("BRUSH ALPHAS")
+                                            .strong()
+                                            .color(pal.accent),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                alpha_state.toggle(ui);
+                            }
                             if vgui_button(ui, "Import PNG", false, pal).clicked() {
                                 self.action_import_alpha_png(Some(ctx));
                             }
                         });
-                        ui.separator();
+                        alpha_state.show_body_unindented(ui, |ui| {
+                            ui.separator();
 
-                        for i in 0..self.alphas.len() {
-                            self.ensure_alpha_thumb(ctx, i);
-                        }
+                            for i in 0..self.alphas.len() {
+                                self.ensure_alpha_thumb(ctx, i);
+                            }
 
-                        let (acols, acell_w) =
-                            adaptive_grid_columns(ui.available_width(), 52.0, 4, 3.0);
-                        let card_w = acell_w.max(1.0);
-                        egui::Grid::new("alpha_grid")
-                            .num_columns(acols)
-                            .min_col_width(0.0)
-                            .spacing(Vec2::new(3.0, 3.0))
-                            .show(ui, |ui| {
-                                for i in 0..self.alphas.len() {
-                                    let selected = self.selected_alpha == i;
-                                    let name = self.alphas[i].name.clone();
-                                    let thumb = self.alpha_thumbs.get(i).and_then(|t| t.clone());
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(card_w, 40.0),
-                                        Sense::click(),
-                                    );
-                                    let fill = if selected {
-                                        pal.bg_well
-                                    } else if resp.hovered() {
-                                        pal.bg_hover
-                                    } else {
-                                        pal.bg_panel
-                                    };
-                                    ui.painter().rect_filled(rect, Rounding::ZERO, fill);
-                                    if selected {
-                                        paint_sunken_bevel(ui.painter(), rect, pal);
-                                    } else {
-                                        paint_raised_bevel(ui.painter(), rect, pal);
-                                    }
-                                    if let Some(tex) = thumb {
-                                        let img_rect = Rect::from_center_size(
-                                            Pos2::new(rect.center().x, rect.min.y + 14.0),
-                                            Vec2::splat(20.0),
+                            let (acols, acell_w) =
+                                adaptive_grid_columns(ui.available_width(), 52.0, 4, 3.0);
+                            let card_w = acell_w.max(1.0);
+                            egui::Grid::new("alpha_grid")
+                                .num_columns(acols)
+                                .min_col_width(0.0)
+                                .spacing(Vec2::new(3.0, 3.0))
+                                .show(ui, |ui| {
+                                    for i in 0..self.alphas.len() {
+                                        let selected = self.selected_alpha == i;
+                                        let name = self.alphas[i].name.clone();
+                                        let thumb = self.alpha_thumbs.get(i).and_then(|t| t.clone());
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(card_w, 40.0),
+                                            Sense::click(),
                                         );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            img_rect,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
+                                        let fill = if selected {
+                                            pal.bg_well
+                                        } else if resp.hovered() {
+                                            pal.bg_hover
+                                        } else {
+                                            pal.bg_panel
+                                        };
+                                        ui.painter().rect_filled(rect, Rounding::ZERO, fill);
+                                        if selected {
+                                            paint_sunken_bevel(ui.painter(), rect, pal);
+                                        } else {
+                                            paint_raised_bevel(ui.painter(), rect, pal);
+                                        }
+                                        if let Some(tex) = thumb {
+                                            let img_rect = Rect::from_center_size(
+                                                Pos2::new(rect.center().x, rect.min.y + 14.0),
+                                                Vec2::splat(20.0),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                img_rect,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        ui.painter().with_clip_rect(rect).text(
+                                            Pos2::new(rect.center().x, rect.max.y - 3.0),
+                                            egui::Align2::CENTER_BOTTOM,
+                                            name,
+                                            egui::FontId::proportional(9.0),
+                                            if selected { pal.accent } else { pal.text_main },
                                         );
-                                    }
-                                    ui.painter().with_clip_rect(rect).text(
-                                        Pos2::new(rect.center().x, rect.max.y - 3.0),
-                                        egui::Align2::CENTER_BOTTOM,
-                                        name,
-                                        egui::FontId::proportional(9.0),
-                                        if selected { pal.accent } else { pal.text_main },
-                                    );
-                                    if resp.clicked() {
-                                        self.selected_alpha = i;
-                                        if i != 0
-                                            && matches!(
-                                                self.active_tool,
-                                                BrushTool::PixelHard | BrushTool::Soft
-                                            )
-                                        {
-                                            self.finish_active_stroke();
-                                            self.active_tool = BrushTool::AlphaStamp;
+                                        if resp.clicked() {
+                                            self.selected_alpha = i;
+                                            if i != 0
+                                                && matches!(
+                                                    self.active_tool,
+                                                    BrushTool::PixelHard | BrushTool::Soft
+                                                )
+                                            {
+                                                self.finish_active_stroke();
+                                                self.active_tool = BrushTool::AlphaStamp;
+                                            }
+                                        }
+                                        if i % acols == acols - 1 {
+                                            ui.end_row();
                                         }
                                     }
-                                    if i % acols == acols - 1 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
+                                });
 
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new(BUNDLED_ALPHA_ATTRIBUTION)
-                                .small()
-                                .color(pal.text_muted),
-                        );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(BUNDLED_ALPHA_ATTRIBUTION)
+                                    .small()
+                                    .color(pal.text_muted),
+                            );
+                        });
                     });
 
                     ui.add_space(4.0);
@@ -3663,15 +4018,23 @@ impl PbrBuddyApp {
             ui.add_space(4.0);
         }
 
-        let outcome = crate::ui_pbr::render_pbr_gen_tab(
+        let outcome = crate::ui_pbr::render_pbr_gen_tab_ex(
             ui,
             &mut self.channel_params,
             &mut self.pbr_options,
             &mut self.material_channels,
+            Some(&mut self.viewport.solo),
             pal,
         );
         if outcome.params_changed {
             self.seamless_paint = self.channel_params.seamless;
+        }
+        if outcome.solo_changed {
+            self.dirty_2d_tex = true;
+            self.dirty_2d_rect = None;
+            self.dirty_3d_tex = true;
+            self.dirty_3d_rect = None;
+            self.status_hint = format!("Solo channel: {}", solo_label(self.viewport.solo));
         }
         self.dragging_slider |= outcome.dragging_slider;
         if outcome.params_changed || outcome.options_changed || outcome.channels_changed {
@@ -4290,44 +4653,131 @@ impl PbrBuddyApp {
             if ui
                 .checkbox(
                     &mut self.extended_filters.use_active_palette_for_dither,
-                    "Use Active Palette for Dither",
+                    "Follow Active Paint Palette",
                 )
                 .changed()
             {
                 if self.extended_filters.use_active_palette_for_dither {
+                    self.extended_filters.dither_palette_id = None;
                     self.sync_dither_palette_from_library();
                 }
                 changed = true;
             }
 
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Find:").small().color(pal.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.dither_palette_search)
+                        .desired_width((ui.available_width() - 60.0).max(60.0))
+                        .hint_text("name or tag..."),
+                );
+                if !self.dither_palette_search.is_empty()
+                    && vgui_button(ui, "×", false, pal).clicked()
+                {
+                    self.dither_palette_search.clear();
+                }
+            });
+
+            let pal_name: String = if self.extended_filters.use_active_palette_for_dither {
+                let ap = self.palette_library.active_palette();
+                format!("Active: {} ({})", ap.name, ap.colors.len())
+            } else if let Some(ref pid) = self.extended_filters.dither_palette_id {
+                if let Some(lp) = self.palette_library.palette_by_id(pid) {
+                    format!("{} ({})", lp.name, lp.colors.len())
+                } else {
+                    "Custom / Active".to_string()
+                }
+            } else {
+                match &self.retro_filters.palette {
+                    PalettePreset::Hl1 => "HL1 Industrial (16)".to_string(),
+                    PalettePreset::Ps1 => "PS1 Warm (32)".to_string(),
+                    PalettePreset::Pico8 => "PICO-8 (16)".to_string(),
+                    PalettePreset::GameBoy => "GameBoy Olive (4)".to_string(),
+                    PalettePreset::Custom(c) => format!("Custom ({})", c.len()),
+                }
+            };
+
+            let filtered_lib: Vec<(String, String, usize)> = self
+                .palette_library
+                .filter(&self.dither_palette_search, &[])
+                .into_iter()
+                .map(|p| (p.id.clone(), p.name.clone(), p.colors.len()))
+                .collect();
+
             ui.horizontal_wrapped(|ui| {
                 ui.label("Palette:");
-                let pal_name = match &self.retro_filters.palette {
-                    PalettePreset::Hl1 => "HL1 (16)",
-                    PalettePreset::Ps1 => "PS1 (32)",
-                    PalettePreset::Pico8 => "PICO-8 (16)",
-                    PalettePreset::GameBoy => "GameBoy (4)",
-                    PalettePreset::Custom(_) => "Custom / Active",
-                };
                 egui::ComboBox::from_id_salt("retro_palette_combo")
-                    .selected_text(pal_name)
+                    .selected_text(&pal_name)
                     .show_ui(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Classic Retro Presets")
+                                .small()
+                                .strong()
+                                .color(pal.text_muted),
+                        );
                         for (preset, lbl) in [
                             (PalettePreset::Hl1, "HL1 Industrial (16)"),
                             (PalettePreset::Ps1, "PS1 Warm (32)"),
                             (PalettePreset::Pico8, "PICO-8 (16)"),
                             (PalettePreset::GameBoy, "GameBoy Olive (4)"),
                         ] {
-                            if ui
-                                .selectable_label(self.retro_filters.palette == preset, lbl)
-                                .clicked()
-                            {
+                            let is_sel = !self.extended_filters.use_active_palette_for_dither
+                                && self.extended_filters.dither_palette_id.is_none()
+                                && self.retro_filters.palette == preset;
+                            if ui.selectable_label(is_sel, lbl).clicked() {
                                 self.extended_filters.use_active_palette_for_dither = false;
+                                self.extended_filters.dither_palette_id = None;
                                 self.retro_filters.palette = preset;
                                 changed = true;
                             }
                         }
+
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Library Palettes ({})",
+                                filtered_lib.len()
+                            ))
+                            .small()
+                            .strong()
+                            .color(pal.accent),
+                        );
+                        if filtered_lib.is_empty() {
+                            ui.label(
+                                egui::RichText::new("(No matching palettes)")
+                                    .small()
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        for (pid, pname, pcount) in &filtered_lib {
+                            let is_sel = !self.extended_filters.use_active_palette_for_dither
+                                && self.extended_filters.dither_palette_id.as_deref()
+                                    == Some(pid.as_str());
+                            if ui
+                                .selectable_label(is_sel, format!("{pname} ({pcount})"))
+                                .clicked()
+                            {
+                                self.extended_filters.use_active_palette_for_dither = false;
+                                self.extended_filters.dither_palette_id = Some(pid.clone());
+                                self.sync_dither_palette_from_library();
+                                changed = true;
+                            }
+                        }
                     });
+
+                if !self.extended_filters.use_active_palette_for_dither {
+                    if let Some(ref pid) = self.extended_filters.dither_palette_id.clone() {
+                        if vgui_button(ui, "Use in Paint", false, pal)
+                            .on_hover_text("Select this palette in the left Color & Palette panel")
+                            .clicked()
+                            && self.palette_library.select_palette(pid)
+                        {
+                            self.palette_ui.selected_swatch = None;
+                            self.palette_ui.rename_active = false;
+                            self.mark_project_dirty();
+                        }
+                    }
+                }
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -4365,14 +4815,24 @@ impl PbrBuddyApp {
             changed |= dither_resp.changed();
             self.dragging_slider |= dither_resp.dragged();
 
-            let preview_colors = palette_colors(&self.retro_filters.palette);
+            let preview_colors = self
+                .resolve_dither_palette_colors()
+                .unwrap_or_else(|| palette_colors(&self.retro_filters.palette));
             ui.horizontal_wrapped(|ui| {
-                for c in preview_colors.iter().take(16) {
+                for c in preview_colors.iter().take(32) {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
                     ui.painter().rect_filled(
                         r,
                         Rounding::ZERO,
                         Color32::from_rgb(c[0], c[1], c[2]),
+                    );
+                }
+                if preview_colors.len() > 32 {
+                    ui.label(
+                        egui::RichText::new(format!("+{}", preview_colors.len() - 32))
+                            .monospace()
+                            .small()
+                            .color(pal.text_muted),
                     );
                 }
             });
@@ -4743,15 +5203,31 @@ impl PbrBuddyApp {
                 &self.material_channels,
                 &self.export_options,
             ),
-            ExportPreviewMode::Godot => crate::export::generate_godot_tres_with_mask(
-                &self.export_asset_name,
-                &self.channel_params,
-                self.export_format,
-                self.viewport.nearest_filter,
-                &self.godot_res_prefix,
-                &self.material_channels,
-                &self.export_options,
-            ),
+            ExportPreviewMode::Godot => {
+                let effective_prefix = if self.export_options.godot.auto_detect_paths {
+                    self.export_ui
+                        .export_dir_path()
+                        .map(|d| {
+                            crate::export::resolve_godot_export_prefix(
+                                &d,
+                                &self.godot_res_prefix,
+                                true,
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    self.godot_res_prefix.clone()
+                };
+                crate::export::generate_godot_tres_with_mask(
+                    &self.export_asset_name,
+                    &self.channel_params,
+                    self.export_format,
+                    self.viewport.nearest_filter,
+                    &effective_prefix,
+                    &self.material_channels,
+                    &self.export_options,
+                )
+            }
             ExportPreviewMode::Pbrb => {
                 let manifest = serde_json::json!({
                     "format": "PBRB0001",
@@ -5399,15 +5875,36 @@ impl PbrBuddyApp {
                             .show_value(false),
                     );
                 }
-                if vgui_button(ui, "Fit", false, pal).clicked() {
+                if vgui_button(ui, "Fit", false, pal)
+                    .on_hover_text("Fit canvas to 2D pane (F)")
+                    .clicked()
+                {
                     self.zoom_2d = 1.0;
                     self.pan_2d = [0.0, 0.0];
                 }
+                if vgui_button(ui, "1:1", false, pal)
+                    .on_hover_text("Reset zoom to 1:1 native texel scale")
+                    .clicked()
+                {
+                    let pane_w = (pane_rect.width() - 24.0).max(16.0);
+                    let pane_h = (pane_rect.height() - 72.0).max(16.0);
+                    let tw = self.layers.width.max(1) as f32;
+                    let th = self.layers.height.max(1) as f32;
+                    let fit_s = (pane_w / tw).min(pane_h / th).max(0.1);
+                    self.zoom_2d = (1.0 / fit_s).clamp(0.25, 12.0);
+                    self.pan_2d = [0.0, 0.0];
+                }
+                ui.label(
+                    egui::RichText::new(format!("{:.0}%", self.zoom_2d * 100.0))
+                        .monospace()
+                        .small()
+                        .color(pal.text_muted),
+                );
                 if vgui_button(ui, "Load Texture...", false, pal).clicked() {
                     self.action_import_base_texture(false, Some(ctx));
                 }
                 if vgui_button(ui, "Reset Sample", false, pal).clicked() {
-                    self.action_new_project();
+                    self.request_new_project_with_guard();
                 }
             });
 
@@ -5573,6 +6070,18 @@ impl PbrBuddyApp {
                             Pos2::new(split_x, canvas_rect.max.y),
                         ],
                         Stroke::new(2.0_f32, pal.accent_bright),
+                    );
+                    let handle_y = canvas_rect
+                        .center()
+                        .y
+                        .clamp(well_rect.min.y + 18.0, well_rect.max.y - 18.0);
+                    let grab_rect =
+                        Rect::from_center_size(Pos2::new(split_x, handle_y), Vec2::new(10.0, 28.0));
+                    clip_painter.rect_filled(grab_rect, Rounding::same(2.0), pal.accent);
+                    clip_painter.rect_stroke(
+                        grab_rect,
+                        Rounding::same(2.0),
+                        Stroke::new(1.0_f32, pal.accent_bright),
                     );
                 }
             }
@@ -5905,6 +6414,7 @@ impl PbrBuddyApp {
                 }
             }
 
+            let space_pan = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
             let (
                 ctrl_down,
                 shift_down,
@@ -5931,10 +6441,52 @@ impl PbrBuddyApp {
                 )
             });
 
+            // Interactive 2D Compare-Split drag handle
+            if !lmb_down || self.viewport_options.compare_channel.is_none() || disp_w <= 1.0 {
+                self.dragging_compare_split = false;
+            } else if self.dragging_compare_split {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    self.viewport_options.compare_split =
+                        ((pos.x - canvas_rect.min.x) / disp_w).clamp(0.0, 1.0);
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if self.viewport_options.compare_channel.is_some()
+                && resp.hovered()
+                && !ctrl_down
+                && !alt_down
+                && !space_pan
+                && !mmb_down
+            {
+                if let Some(pos) = hover_pos {
+                    let split_x =
+                        canvas_rect.min.x + disp_w * self.viewport_options.compare_split.clamp(0.0, 1.0);
+                    if (pos.x - split_x).abs() <= 8.0 && canvas_rect.contains(pos) {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        if lmb_pressed {
+                            self.finish_active_stroke();
+                            self.dragging_compare_split = true;
+                        }
+                    }
+                }
+            }
+
+            // Space + LMB drag 2D pan (standard 2D editor navigation without accidental brush dabs)
+            if !self.dragging_compare_split && self.brush_adjust_drag.is_none() && space_pan {
+                if lmb_down && (resp.dragged() || resp.hovered()) {
+                    self.pan_2d[0] += ptr_delta.x;
+                    self.pan_2d[1] += ptr_delta.y;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+
+            let block_paint = self.dragging_compare_split || space_pan || mmb_down;
+
             // Substance Painter on-canvas brush adjust drags:
             // - Ctrl + RMB drag: Horizontal = Size, Vertical = Hardness
             // - Ctrl + LMB drag: Horizontal = Flow/Opacity, Vertical = Alpha Angle
-            if self.brush_adjust_drag.is_none() && resp.hovered() && ctrl_down {
+            if !block_paint && self.brush_adjust_drag.is_none() && resp.hovered() && ctrl_down {
                 if let Some(pos) = hover_pos {
                     if rmb_pressed {
                         self.finish_active_stroke();
@@ -6079,7 +6631,7 @@ impl PbrBuddyApp {
                 }
             }
 
-            if self.brush_adjust_drag.is_none() && lmb_pressed && resp.hovered() {
+            if !block_paint && self.brush_adjust_drag.is_none() && lmb_pressed && resp.hovered() {
                 if let Some(pos) = hover_pos {
                     let tx_f = ((pos.x - canvas_rect.min.x) / disp_w) * tex_w;
                     let ty_f = ((pos.y - canvas_rect.min.y) / disp_h) * tex_h;
@@ -6112,7 +6664,8 @@ impl PbrBuddyApp {
                         }
                     }
                 }
-            } else if self.brush_adjust_drag.is_none()
+            } else if !block_paint
+                && self.brush_adjust_drag.is_none()
                 && !ctrl_down
                 && lmb_down
                 && (self.stroke_snapshot_pushed || self.line_rect_start.is_some())
@@ -6963,6 +7516,61 @@ impl PbrBuddyApp {
                         .small()
                         .color(pal.text_muted),
                     );
+                    if app.cursor_2d[0] >= 0
+                        && app.cursor_2d[1] >= 0
+                        && (app.cursor_2d[0] as u32) < app.cached_maps.width
+                        && (app.cursor_2d[1] as u32) < app.cached_maps.height
+                    {
+                        let p_idx = (app.cursor_2d[1] as usize)
+                            * (app.cached_maps.width as usize)
+                            + (app.cursor_2d[0] as usize);
+                        let p4 = p_idx * 4;
+                        if p4 + 3 < app.cached_maps.diffuse.len() {
+                            let r = app.cached_maps.diffuse[p4];
+                            let g = app.cached_maps.diffuse[p4 + 1];
+                            let b = app.cached_maps.diffuse[p4 + 2];
+                            let (sr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                sr,
+                                Rounding::ZERO,
+                                Color32::from_rgb(r, g, b),
+                            );
+                            ui.painter().rect_stroke(
+                                sr,
+                                Rounding::ZERO,
+                                Stroke::new(1.0_f32, pal.bevel_dark),
+                            );
+                            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&hex)
+                                            .monospace()
+                                            .small()
+                                            .color(pal.text_main),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Click to copy inspected pixel hex")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(hex.clone());
+                                app.status_hint = format!("Copied pixel {hex} to clipboard.");
+                            }
+                            let h_v = app.cached_maps.height_map.get(p_idx).copied().unwrap_or(0.5);
+                            let r_v = app.cached_maps.roughness.get(p_idx).copied().unwrap_or(0.5);
+                            let m_v = app.cached_maps.metallic.get(p_idx).copied().unwrap_or(0.0);
+                            let ao_v = app.cached_maps.ao.get(p_idx).copied().unwrap_or(1.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "H:{h_v:.2} R:{r_v:.2} M:{m_v:.2} AO:{ao_v:.2}"
+                                ))
+                                .monospace()
+                                .small()
+                                .color(pal.text_muted),
+                            );
+                        }
+                    }
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
@@ -7010,16 +7618,97 @@ impl PbrBuddyApp {
                             .color(pal.accent),
                     );
                 };
+
+                let perf_snap = app_perf_summary(self);
+                let render_perf_items = |ui: &mut egui::Ui, reverse_order: bool| {
+                    let render_backend = |ui: &mut egui::Ui| {
+                        let backend_color = if perf_snap.hw_accel {
+                            pal.ok
+                        } else {
+                            pal.text_muted
+                        };
+                        ui.label(
+                            egui::RichText::new(&perf_snap.backend_text)
+                                .monospace()
+                                .small()
+                                .color(backend_color),
+                        )
+                        .on_hover_text(&perf_snap.tooltip);
+                    };
+                    let render_fps = |ui: &mut egui::Ui| {
+                        ui.label(
+                            egui::RichText::new(&perf_snap.fps_text)
+                                .monospace()
+                                .small()
+                                .color(perf_snap.fps_color(pal)),
+                        )
+                        .on_hover_text(&perf_snap.tooltip);
+                    };
+                    let render_pbr = |ui: &mut egui::Ui| {
+                        ui.label(
+                            egui::RichText::new(&perf_snap.pbr_text)
+                                .monospace()
+                                .small()
+                                .color(pal.text_muted),
+                        )
+                        .on_hover_text(&perf_snap.tooltip);
+                    };
+                    let render_mem = |ui: &mut egui::Ui| {
+                        ui.label(
+                            egui::RichText::new(&perf_snap.mem_text)
+                                .monospace()
+                                .small()
+                                .color(pal.text_main),
+                        )
+                        .on_hover_text(&perf_snap.tooltip);
+                    };
+                    if reverse_order {
+                        render_mem(ui);
+                        ui.separator();
+                        render_pbr(ui);
+                        ui.separator();
+                        render_fps(ui);
+                        ui.separator();
+                        render_backend(ui);
+                    } else {
+                        render_backend(ui);
+                        ui.separator();
+                        render_fps(ui);
+                        ui.separator();
+                        render_pbr(ui);
+                        ui.separator();
+                        render_mem(ui);
+                    }
+                };
+
                 if narrow_win {
                     egui::ScrollArea::horizontal()
                         .id_salt("status_bar_scroll")
                         .min_scrolled_width(0.0)
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| render_status_items(ui, self));
+                            ui.horizontal(|ui| {
+                                render_status_items(ui, self);
+                                ui.separator();
+                                render_perf_items(ui, false);
+                            });
                         });
                 } else {
-                    ui.horizontal_wrapped(|ui| render_status_items(ui, self));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_perf_items(ui, true);
+                        ui.separator();
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("status_bar_left_scroll")
+                                .min_scrolled_width(0.0)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| render_status_items(ui, self));
+                                });
+                        });
+                    });
                 }
             });
     }
@@ -7409,9 +8098,100 @@ impl PbrBuddyApp {
         self.show_overview_modal = open;
     }
 
+    fn render_discard_confirm_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(action) = self.pending_discard_action else {
+            return;
+        };
+        let title = match action {
+            PendingDiscardAction::CloseApp => "Unsaved Changes — Exit PBRBuddy?",
+            PendingDiscardAction::NewProject => "Unsaved Changes — Start New Project?",
+        };
+        let prompt = match action {
+            PendingDiscardAction::CloseApp => {
+                "This project has unsaved changes. Save before closing?"
+            }
+            PendingDiscardAction::NewProject => {
+                "Starting a new project will discard unsaved changes. Save first?"
+            }
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(vgui_panel_frame(pal, false))
+            .show(ctx, |ui| {
+                ui.label(prompt);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if vgui_button(ui, "Save", true, pal).clicked() {
+                        if self.project_path.is_some() {
+                            self.action_save_project(false, Some(ctx));
+                            if !self.dirty_project {
+                                self.pending_discard_action = None;
+                                match action {
+                                    PendingDiscardAction::NewProject => self.action_new_project(),
+                                    PendingDiscardAction::CloseApp => {
+                                        self.allow_close_without_save = true;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                }
+                            }
+                        } else {
+                            self.pending_discard_action = None;
+                            self.action_save_project(true, Some(ctx));
+                        }
+                    }
+                    if vgui_button(ui, "Discard", false, pal).clicked() {
+                        self.pending_discard_action = None;
+                        match action {
+                            PendingDiscardAction::NewProject => self.action_new_project(),
+                            PendingDiscardAction::CloseApp => {
+                                self.allow_close_without_save = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                    }
+                    if vgui_button(ui, "Cancel", false, pal).clicked() {
+                        self.pending_discard_action = None;
+                    }
+                });
+            });
+    }
+
     fn update_ui(&mut self, ctx: &egui::Context) {
+        let frame_start = Instant::now();
+        let dt_secs = self
+            .perf_stats
+            .last_frame_at
+            .map(|prev| frame_start.saturating_duration_since(prev).as_secs_f32());
+        self.perf_stats.last_frame_at = Some(frame_start);
+
         self.dragging_slider = false;
         self.poll_dialogs(ctx);
+
+        // Protect against accidental window close when unsaved changes exist
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.dirty_project
+            && !self.allow_close_without_save
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_discard_action = Some(PendingDiscardAction::CloseApp);
+        }
+
+        // Drag-and-drop import for textures, 3D meshes, .pbrb projects, and palettes
+        let (dropped_files, has_hovered_files) = ctx.input(|i| {
+            (
+                i.raw.dropped_files.clone(),
+                !i.raw.hovered_files.is_empty(),
+            )
+        });
+        for df in dropped_files {
+            if let Some(ref path) = df.path {
+                if let Err(err) = self.import_dropped_path(path, Some(ctx)) {
+                    self.status_hint = format!("Drop import failed: {err}");
+                }
+            }
+        }
 
         self.apply_ui_scale_if_needed(ctx);
         if self.style_applied_theme != Some(self.theme)
@@ -7465,6 +8245,32 @@ impl PbrBuddyApp {
         self.render_preferences_modal_host(ctx, &pal);
         self.render_controls_modal(ctx, &pal);
         self.render_overview_modal(ctx, &pal);
+        self.render_discard_confirm_modal(ctx, &pal);
+
+        if has_hovered_files {
+            let screen = ctx.screen_rect();
+            let fg_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_file_overlay"),
+            ));
+            fg_painter.rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(16, 20, 16, 175),
+            );
+            fg_painter.rect_stroke(
+                screen.shrink(14.0),
+                Rounding::ZERO,
+                Stroke::new(2.0_f32, pal.accent_bright),
+            );
+            fg_painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "DROP FILE TO IMPORT\nTexture (.png/.jpg/.bmp) • 3D Model (.obj/.glb/.gltf) • Project (.pbrb) • Palette (.gpl/.hex/.pal)",
+                egui::FontId::proportional(15.0),
+                pal.accent_bright,
+            );
+        }
 
         let _ = self.maybe_run_autosave();
         let desired_title = format!(
@@ -7476,6 +8282,8 @@ impl PbrBuddyApp {
             self.last_window_title = desired_title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
         }
+        let cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.perf_stats.record_frame_timing(dt_secs, cpu_ms);
     }
 }
 
@@ -7528,6 +8336,104 @@ fn solo_label(ch: ChannelId) -> &'static str {
         ChannelId::Metallic => "6:Metallic",
         ChannelId::Ao => "7:AO",
         ChannelId::Emission => "8:Emission",
+    }
+}
+
+struct PerfSummary {
+    hw_accel: bool,
+    smoothed_fps: f32,
+    backend_text: String,
+    fps_text: String,
+    pbr_text: String,
+    mem_text: String,
+    tooltip: String,
+}
+
+impl PerfSummary {
+    fn fps_color(&self, pal: &ThemePalette) -> Color32 {
+        if self.smoothed_fps <= 0.0 {
+            pal.text_muted
+        } else if self.smoothed_fps >= 50.0 {
+            pal.ok
+        } else if self.smoothed_fps >= 25.0 {
+            pal.accent
+        } else {
+            pal.danger
+        }
+    }
+}
+
+fn app_perf_summary(app: &PbrBuddyApp) -> PerfSummary {
+    let hw_accel = app.uses_hardware_3d_path();
+    let backend_text = if hw_accel {
+        if app.proxy_maps.is_some() {
+            "GL PROXY".to_string()
+        } else {
+            "GL".to_string()
+        }
+    } else if app.proxy_maps.is_some() {
+        "CPU PROXY".to_string()
+    } else {
+        "CPU".to_string()
+    };
+
+    let smoothed_fps = app.perf_stats.smoothed_fps;
+    let fps_text = if smoothed_fps > 0.0 {
+        format!("{:.0} FPS ({:.1}ms)", smoothed_fps, app.perf_stats.smoothed_cpu_ms)
+    } else {
+        format!("-- FPS ({:.1}ms)", app.perf_stats.smoothed_cpu_ms)
+    };
+
+    let pbr_text = format!(
+        "PBR{}: {:.1}ms",
+        if app.perf_stats.last_pbr_partial { "*" } else { "" },
+        app.perf_stats.last_pbr_ms
+    );
+
+    let mem = app.memory_breakdown();
+    let mem_text = format!("MEM {}", format_mem_bytes(mem.total_bytes()));
+    let tris: usize = app.meshes.iter().map(|m| m.indices.len() / 3).sum();
+
+    let fps_line = if smoothed_fps > 0.0 {
+        format!(
+            "{:.1} FPS (frame interval {:.1} ms)",
+            smoothed_fps, app.perf_stats.smoothed_frame_ms
+        )
+    } else {
+        "Idle / waiting for active frame delta".to_string()
+    };
+    let tooltip = format!(
+        "Performance Stats\n\
+         FPS: {fps_line}\n\
+         UI / CPU frame: {:.2} ms (frames: {})\n\
+         Last PBR recompute: {:.2} ms ({})\n\
+         3D Renderer: {} ({}x{}, {tris} tris)\n\
+         Memory: {} total (Layers {}, Maps {}, Undo {})",
+        app.perf_stats.smoothed_cpu_ms,
+        app.perf_stats.frame_count,
+        app.perf_stats.last_pbr_ms,
+        if app.perf_stats.last_pbr_partial {
+            "partial / proxy"
+        } else {
+            "full canvas"
+        },
+        if hw_accel { "OpenGL GPU" } else { "CPU software" },
+        app.last_3d_render_size[0],
+        app.last_3d_render_size[1],
+        format_mem_bytes(mem.total_bytes()),
+        format_mem_bytes(mem.layers_bytes),
+        format_mem_bytes(mem.maps_bytes),
+        format_mem_bytes(mem.undo_bytes),
+    );
+
+    PerfSummary {
+        hw_accel,
+        smoothed_fps,
+        backend_text,
+        fps_text,
+        pbr_text,
+        mem_text,
+        tooltip,
     }
 }
 
@@ -8390,5 +9296,191 @@ mod tests {
                 .join("PBRBuddy")
                 .join("autosave")
         );
+    }
+
+    #[test]
+    fn dither_palette_can_select_any_library_palette_and_live_syncs() {
+        let mut app = PbrBuddyApp::new_for_test();
+        let custom_id = app.palette_library.create_palette(
+            "Cyber Duo",
+            vec!["modern".to_string()],
+            vec![[10, 20, 30], [230, 240, 120]],
+        );
+        // Active paint palette stays untouched while ditherer picks the custom library palette
+        let orig_active_id = app.palette_library.active_palette_id.clone();
+        assert_ne!(orig_active_id, custom_id);
+
+        app.retro_filters.dither_enabled = true;
+        app.retro_filters.dither_mode = DitherMode::None;
+        app.extended_filters.use_active_palette_for_dither = false;
+        app.extended_filters.dither_palette_id = Some(custom_id.clone());
+        app.sync_dither_palette_from_library();
+
+        assert_eq!(
+            app.retro_filters.palette,
+            PalettePreset::Custom(vec![[10, 20, 30], [230, 240, 120]])
+        );
+        app.recompute_maps_now();
+        for px in app.cached_maps.diffuse.chunks_exact(4) {
+            let rgb = [px[0], px[1], px[2]];
+            assert!(
+                rgb == [10, 20, 30] || rgb == [230, 240, 120],
+                "unexpected dither color {rgb:?}"
+            );
+        }
+
+        // Editing a swatch in the selected library palette live-updates global dither output
+        assert!(app.palette_library.set_color(&custom_id, 0, [50, 60, 70]));
+        app.sync_dither_palette_from_library();
+        app.recompute_maps_now();
+        for px in app.cached_maps.diffuse.chunks_exact(4) {
+            let rgb = [px[0], px[1], px[2]];
+            assert!(
+                rgb == [50, 60, 70] || rgb == [230, 240, 120],
+                "expected updated library swatch, got {rgb:?}"
+            );
+        }
+
+        // Round-trip via .pbrb preserves dither_palette_id
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pbrb_path = dir.path().join("dither_lib.pbrb");
+        let snap = app.build_project_snapshot();
+        assert_eq!(snap.extended_filters.dither_palette_id, Some(custom_id.clone()));
+        save_project(&pbrb_path, &snap).expect("save pbrb");
+
+        let mut app2 = PbrBuddyApp::new_for_test();
+        app2.load_project_from_path(&pbrb_path, None)
+            .expect("load pbrb");
+        assert_eq!(app2.extended_filters.dither_palette_id, Some(custom_id.clone()));
+        assert_eq!(
+            app2.retro_filters.palette,
+            PalettePreset::Custom(vec![[50, 60, 70], [230, 240, 120]])
+        );
+
+        // Deleting referenced palette falls back cleanly
+        assert!(app2.palette_library.delete_palette(&custom_id));
+        app2.sync_dither_palette_from_library();
+        assert_eq!(app2.extended_filters.dither_palette_id, None);
+        assert_eq!(app2.retro_filters.palette, PalettePreset::Hl1);
+    }
+
+    #[test]
+    fn recent_colors_dedupes_caps_at_8_and_dropped_file_routing_works() {
+        let mut app = PbrBuddyApp::new_for_test();
+        for i in 0u8..12 {
+            app.set_fg_color([i * 15, i * 10, i * 5, 255]);
+        }
+        assert_eq!(app.recent_colors.len(), 8);
+        assert_eq!(app.recent_colors[0], [11 * 15, 11 * 10, 11 * 5, 255]);
+
+        // Re-selecting an older color moves it to front without duplicating
+        let moved = app.recent_colors[4];
+        app.set_fg_color(moved);
+        assert_eq!(app.recent_colors.len(), 8);
+        assert_eq!(app.recent_colors[0], moved);
+
+        // Dropped .hex palette imports and selects cleanly
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_path = dir.path().join("dropped_test.hex");
+        std::fs::write(&hex_path, "112233\n445566\nAABBCC\n").expect("write hex");
+        app.import_dropped_path(&hex_path, None)
+            .expect("import dropped hex");
+        assert_eq!(app.palette_library.active_palette().name, "dropped_test");
+        assert_eq!(
+            app.palette_library.active_palette().colors,
+            vec![[0x11, 0x22, 0x33], [0x44, 0x55, 0x66], [0xAA, 0xBB, 0xCC]]
+        );
+
+        // Dropped .png image imports as base layer
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([90, 140, 200, 255]));
+        let png_path = dir.path().join("dropped_tex.png");
+        img.save(&png_path).expect("save png");
+        app.import_dropped_path(&png_path, None)
+            .expect("import dropped png");
+        assert_eq!(app.layers.width, 16);
+        assert_eq!(app.layers.height, 16);
+
+        // Dirty project guard blocks immediate wipe on New Project
+        app.dirty_project = true;
+        app.request_new_project_with_guard();
+        assert_eq!(
+            app.pending_discard_action,
+            Some(PendingDiscardAction::NewProject)
+        );
+        assert_eq!(app.layers.width, 16);
+    }
+
+    #[test]
+    fn perf_stats_smoothing_idle_guard_memory_and_status_bar_render() {
+        let mut stats = PerfStats::default();
+        stats.record_frame_timing(None, 2.5);
+        assert_eq!(stats.frame_count, 1);
+        assert_eq!(stats.smoothed_fps, 0.0);
+        assert!((stats.smoothed_cpu_ms - 2.5).abs() < 1e-4);
+
+        for _ in 0..24 {
+            stats.record_frame_timing(Some(1.0 / 60.0), 2.0);
+        }
+        assert!(
+            (stats.smoothed_fps - 60.0).abs() < 1.0,
+            "expected smoothed_fps ~60, got {}",
+            stats.smoothed_fps
+        );
+        assert!(
+            (stats.smoothed_frame_ms - 16.6667).abs() < 0.5,
+            "expected smoothed_frame_ms ~16.67, got {}",
+            stats.smoothed_frame_ms
+        );
+
+        // Idle gap (>= 0.25s) and non-finite/negative inputs must not ruin FPS
+        let prev_fps = stats.smoothed_fps;
+        stats.record_frame_timing(Some(3.5), 1.0);
+        assert_eq!(stats.smoothed_fps, prev_fps);
+        stats.record_frame_timing(Some(f32::NAN), f32::NAN);
+        stats.record_frame_timing(Some(-1.0), -2.0);
+        assert!(stats.smoothed_fps.is_finite());
+        assert!(stats.smoothed_cpu_ms.is_finite());
+        assert_eq!(stats.smoothed_fps, prev_fps);
+
+        stats.record_pbr_ms(4.25, true);
+        assert!((stats.last_pbr_ms - 4.25).abs() < 1e-4);
+        assert!(stats.last_pbr_partial);
+        stats.record_pbr_ms(f32::NAN, false);
+        assert!((stats.last_pbr_ms - 4.25).abs() < 1e-4);
+
+        assert_eq!(format_mem_bytes(512), "512B");
+        assert_eq!(format_mem_bytes(2048), "2KB");
+        assert_eq!(format_mem_bytes(5 * 1024 * 1024), "5.0MB");
+
+        let mut app = PbrBuddyApp::new_for_test();
+        assert!(app.memory_breakdown().total_bytes() > 0);
+        app.recompute_maps_now();
+        assert!(app.perf_stats.last_pbr_ms >= 0.0);
+
+        let ctx = egui::Context::default();
+        for (w, h) in [(1280.0, 720.0), (520.0, 380.0)] {
+            let mut app_win = PbrBuddyApp::new_for_test();
+            for _ in 0..3 {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+                raw.focused = true;
+                let _ = app_win.render_frame_with_input_for_test(&ctx, raw);
+            }
+            assert!(
+                app_win.perf_stats.frame_count >= 3
+                    && app_win.perf_stats.smoothed_cpu_ms.is_finite()
+            );
+            let rep = app_win.last_layout_report();
+            let eps = 0.5;
+            assert!(
+                rep.center_rect.min.x >= rep.window_rect.min.x - eps
+                    && rep.center_rect.max.x <= rep.window_rect.max.x + eps
+                    && rep.center_rect.min.y >= rep.window_rect.min.y - eps
+                    && rep.center_rect.max.y <= rep.window_rect.max.y + eps,
+                "at {w}x{h} center_rect {:?} escaped window_rect {:?}",
+                rep.center_rect,
+                rep.window_rect
+            );
+        }
     }
 }

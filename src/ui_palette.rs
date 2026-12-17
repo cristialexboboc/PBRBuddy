@@ -7,7 +7,27 @@ use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{DialogPurpose, DialogRequest, DialogResult};
 use crate::ui_export::DialogRunner;
 
-const FEATURED_TAGS: [&str; 5] = ["warm", "cold", "retro", "modern", "bold"];
+const FEATURED_TAGS: [&str; 8] = [
+    "warm",
+    "cold",
+    "retro",
+    "modern",
+    "bold",
+    "32-color",
+    "64-color",
+    "128-color",
+];
+
+fn sample_preview_colors(colors: &[[u8; 3]], max_samples: usize) -> Vec<[u8; 3]> {
+    if colors.len() <= max_samples || max_samples <= 1 {
+        return colors.iter().take(max_samples).copied().collect();
+    }
+    let last = colors.len() - 1;
+    let denom = max_samples - 1;
+    (0..max_samples)
+        .map(|i| colors[(i * last) / denom])
+        .collect()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PaletteUiState {
@@ -358,102 +378,113 @@ pub fn render_palette_panel(
             }
         });
     } else {
-        egui::Grid::new("palette_swatch_grid")
-            .num_columns(pcols)
-            .min_col_width(0.0)
-            .spacing(Vec2::new(2.0, 2.0))
-            .show(ui, |ui| {
-                for (idx, rgb) in active_after_combo.colors.iter().enumerate() {
-                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::splat(swatch_sz), Sense::click());
-                    let is_fg = fg_color[0..3] == *rgb;
-                    let is_bg = bg_color[0..3] == *rgb;
-                    let is_edit_sel =
-                        ui_state.edit_swatches_mode && ui_state.selected_swatch == Some(idx);
+        let mut render_swatch_grid = |ui: &mut egui::Ui| {
+            egui::Grid::new("palette_swatch_grid")
+                .num_columns(pcols)
+                .min_col_width(0.0)
+                .spacing(Vec2::new(2.0, 2.0))
+                .show(ui, |ui| {
+                    for (idx, rgb) in active_after_combo.colors.iter().enumerate() {
+                        let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(swatch_sz), Sense::click());
+                        let is_fg = fg_color[0..3] == *rgb;
+                        let is_bg = bg_color[0..3] == *rgb;
+                        let is_edit_sel =
+                            ui_state.edit_swatches_mode && ui_state.selected_swatch == Some(idx);
 
-                    ui.painter().rect_filled(rect, Rounding::ZERO, c);
-                    let (stroke_w, stroke_c) = if is_edit_sel || is_fg {
-                        (1.5_f32, pal.accent_bright)
-                    } else if is_bg {
-                        (1.5_f32, pal.accent)
-                    } else if resp.hovered() {
-                        (1.0_f32, pal.bevel_light)
-                    } else {
-                        (1.0_f32, pal.bevel_dark)
-                    };
-                    ui.painter().rect_stroke(
-                        rect,
-                        Rounding::ZERO,
-                        Stroke::new(stroke_w, stroke_c),
-                    );
-
-                    if resp.clicked() {
-                        if ui_state.edit_swatches_mode {
-                            ui_state.selected_swatch = Some(idx);
+                        ui.painter().rect_filled(rect, Rounding::ZERO, c);
+                        let (stroke_w, stroke_c) = if is_edit_sel || is_fg {
+                            (1.5_f32, pal.accent_bright)
+                        } else if is_bg {
+                            (1.5_f32, pal.accent)
+                        } else if resp.hovered() {
+                            (1.0_f32, pal.bevel_light)
                         } else {
-                            outcome.set_fg = Some([rgb[0], rgb[1], rgb[2], 255]);
-                        }
-                    }
-                    if resp.middle_clicked() {
-                        outcome.set_bg = Some([rgb[0], rgb[1], rgb[2], 255]);
-                    }
-                    resp.context_menu(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "#{:02X}{:02X}{:02X}",
-                                rgb[0], rgb[1], rgb[2]
-                            ))
-                            .strong(),
+                            (1.0_f32, pal.bevel_dark)
+                        };
+                        ui.painter().rect_stroke(
+                            rect,
+                            Rounding::ZERO,
+                            Stroke::new(stroke_w, stroke_c),
                         );
-                        ui.separator();
-                        if ui.button("Set as Background (BG)").clicked() {
-                            menu_action = Some(SwatchMenuAction::SetBg(*rgb));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Add FG Color Here").clicked() {
-                            menu_action = Some(SwatchMenuAction::AddAfter(idx));
-                            ui.close_menu();
-                        }
-                        if ui.button("Add FG Color to End").clicked() {
-                            menu_action = Some(SwatchMenuAction::AddEnd);
-                            ui.close_menu();
-                        }
-                        if ui.button("Replace with FG Color").clicked() {
-                            menu_action = Some(SwatchMenuAction::Replace(idx));
-                            ui.close_menu();
-                        }
-                        if ui.button("Remove Color").clicked() {
-                            menu_action = Some(SwatchMenuAction::Remove(idx));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                active_is_builtin,
-                                egui::Button::new("Reset Palette to Default"),
-                            )
-                            .clicked()
-                        {
-                            menu_action = Some(SwatchMenuAction::ResetActiveDefault);
-                            ui.close_menu();
-                        }
-                        if ui.button("Reset All Palettes to Default").clicked() {
-                            menu_action = Some(SwatchMenuAction::ResetAllDefault);
-                            ui.close_menu();
-                        }
-                    });
-                    resp.on_hover_text(format!(
-                        "#{:02X}{:02X}{:02X} (LMB: FG, MMB: BG, RMB: Menu)",
-                        rgb[0], rgb[1], rgb[2]
-                    ));
 
-                    if idx % pcols == pcols - 1 {
-                        ui.end_row();
+                        if resp.clicked() {
+                            if ui_state.edit_swatches_mode {
+                                ui_state.selected_swatch = Some(idx);
+                            } else {
+                                outcome.set_fg = Some([rgb[0], rgb[1], rgb[2], 255]);
+                            }
+                        }
+                        if resp.middle_clicked() {
+                            outcome.set_bg = Some([rgb[0], rgb[1], rgb[2], 255]);
+                        }
+                        resp.context_menu(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "#{:02X}{:02X}{:02X}",
+                                    rgb[0], rgb[1], rgb[2]
+                                ))
+                                .strong(),
+                            );
+                            ui.separator();
+                            if ui.button("Set as Background (BG)").clicked() {
+                                menu_action = Some(SwatchMenuAction::SetBg(*rgb));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Add FG Color Here").clicked() {
+                                menu_action = Some(SwatchMenuAction::AddAfter(idx));
+                                ui.close_menu();
+                            }
+                            if ui.button("Add FG Color to End").clicked() {
+                                menu_action = Some(SwatchMenuAction::AddEnd);
+                                ui.close_menu();
+                            }
+                            if ui.button("Replace with FG Color").clicked() {
+                                menu_action = Some(SwatchMenuAction::Replace(idx));
+                                ui.close_menu();
+                            }
+                            if ui.button("Remove Color").clicked() {
+                                menu_action = Some(SwatchMenuAction::Remove(idx));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    active_is_builtin,
+                                    egui::Button::new("Reset Palette to Default"),
+                                )
+                                .clicked()
+                            {
+                                menu_action = Some(SwatchMenuAction::ResetActiveDefault);
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset All Palettes to Default").clicked() {
+                                menu_action = Some(SwatchMenuAction::ResetAllDefault);
+                                ui.close_menu();
+                            }
+                        });
+                        resp.on_hover_text(format!(
+                            "#{:02X}{:02X}{:02X} (LMB: FG, MMB: BG, RMB: Menu)",
+                            rgb[0], rgb[1], rgb[2]
+                        ));
+
+                        if idx % pcols == pcols - 1 {
+                            ui.end_row();
+                        }
                     }
-                }
-            });
+                });
+        };
+        if active_after_combo.colors.len() > 64 {
+            egui::ScrollArea::vertical()
+                .id_salt("palette_swatch_scroll")
+                .max_height(216.0)
+                .auto_shrink([false, true])
+                .show(ui, render_swatch_grid);
+        } else {
+            render_swatch_grid(ui);
+        }
     }
 
     if let Some(action) = menu_action {
@@ -633,7 +664,7 @@ pub fn render_palette_panel(
                     p.id.clone(),
                     p.name.clone(),
                     p.colors.len(),
-                    p.colors.iter().take(8).copied().collect(),
+                    sample_preview_colors(&p.colors, 8),
                 )
             })
             .collect();

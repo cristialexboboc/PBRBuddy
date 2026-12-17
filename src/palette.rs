@@ -85,6 +85,68 @@ fn pal(
     }
 }
 
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f32 + (b as f32 - a as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn ramp_3stop(shadow: u32, mid: u32, highlight: u32, steps: usize) -> Vec<[u8; 3]> {
+    if steps == 0 {
+        return Vec::new();
+    }
+    if steps == 1 {
+        return vec![hex_rgb(mid)];
+    }
+    let s = hex_rgb(shadow);
+    let m = hex_rgb(mid);
+    let h = hex_rgb(highlight);
+    let denom = (steps - 1) as f32;
+    let mut out = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let t = i as f32 / denom;
+        let rgb = if t <= 0.5 {
+            let u = t * 2.0;
+            [
+                lerp_u8(s[0], m[0], u),
+                lerp_u8(s[1], m[1], u),
+                lerp_u8(s[2], m[2], u),
+            ]
+        } else {
+            let u = (t - 0.5) * 2.0;
+            [
+                lerp_u8(m[0], h[0], u),
+                lerp_u8(m[1], h[1], u),
+                lerp_u8(m[2], h[2], u),
+            ]
+        };
+        out.push(rgb);
+    }
+    out
+}
+
+fn build_ramps(ramps: &[(u32, u32, u32)], steps_per_ramp: usize) -> Vec<[u8; 3]> {
+    let mut out = Vec::with_capacity(ramps.len() * steps_per_ramp);
+    for &(s, m, h) in ramps {
+        out.extend(ramp_3stop(s, m, h, steps_per_ramp));
+    }
+    out
+}
+
+fn build_ega_64() -> Vec<[u8; 3]> {
+    const LEVELS: [u8; 4] = [0x00, 0x55, 0xAA, 0xFF];
+    let mut out = Vec::with_capacity(64);
+    for &r in &LEVELS {
+        for &g in &LEVELS {
+            for &b in &LEVELS {
+                out.push([r, g, b]);
+            }
+        }
+    }
+    out
+}
+
 pub fn normalize_tag(tag: &str) -> String {
     tag.trim().to_ascii_lowercase()
 }
@@ -142,7 +204,7 @@ fn make_unique_id(existing: &[ColorPalette], base_name: &str) -> String {
 }
 
 fn builtin_palettes() -> Vec<ColorPalette> {
-    let mut list = Vec::with_capacity(43);
+    let mut list = Vec::with_capacity(61);
 
     // 1. Active Default: MS Paint (Classic 28)
     list.push(pal(
@@ -170,7 +232,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "db32",
         "DB32",
-        &["retro", "pixel-art", "aseprite"],
+        &["retro", "pixel-art", "aseprite", "32-color"],
         &[
             hex_rgb(0x000000), hex_rgb(0x222034), hex_rgb(0x45283c), hex_rgb(0x663931),
             hex_rgb(0x8f563b), hex_rgb(0xdf7126), hex_rgb(0xd9a066), hex_rgb(0xeec39a),
@@ -213,7 +275,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "arne32",
         "Arne32",
-        &["retro", "aseprite"],
+        &["retro", "aseprite", "32-color"],
         &[
             hex_rgb(0x000000), hex_rgb(0x2b2b2b), hex_rgb(0x5f5f5f), hex_rgb(0x9d9d9d),
             hex_rgb(0xd4d4d4), hex_rgb(0xffffff), hex_rgb(0xbe2633), hex_rgb(0xe06f8b),
@@ -230,7 +292,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "endesga-32",
         "Endesga 32",
-        &["modern", "bold", "aseprite"],
+        &["modern", "bold", "aseprite", "32-color"],
         &[
             hex_rgb(0xbe4a2f), hex_rgb(0xd77643), hex_rgb(0xead4aa), hex_rgb(0xe4a672),
             hex_rgb(0xb86f50), hex_rgb(0x733e39), hex_rgb(0x3e2731), hex_rgb(0xa22633),
@@ -247,7 +309,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "endesga-64",
         "Endesga 64",
-        &["modern", "aseprite"],
+        &["modern", "aseprite", "64-color"],
         &[
             hex_rgb(0xff0040), hex_rgb(0x131313), hex_rgb(0x1b1b1b), hex_rgb(0x272727),
             hex_rgb(0x3d3d3d), hex_rgb(0x5d5d5d), hex_rgb(0x858585), hex_rgb(0xb4b4b4),
@@ -272,7 +334,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "aap-64",
         "AAP-64",
-        &["modern", "pixel-art", "aseprite"],
+        &["modern", "pixel-art", "aseprite", "64-color"],
         &[
             hex_rgb(0x060608), hex_rgb(0x141013), hex_rgb(0x3b1725), hex_rgb(0x73172d),
             hex_rgb(0xb4202a), hex_rgb(0xdf3e23), hex_rgb(0xfa6a0a), hex_rgb(0xf9a31b),
@@ -310,7 +372,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "resurrect-64",
         "Resurrect 64",
-        &["modern", "bold", "aseprite"],
+        &["modern", "bold", "aseprite", "64-color"],
         &[
             hex_rgb(0x2e222f), hex_rgb(0x3e3546), hex_rgb(0x625565), hex_rgb(0x966c6c),
             hex_rgb(0xab947a), hex_rgb(0x694f62), hex_rgb(0x7f708a), hex_rgb(0x9babb2),
@@ -488,7 +550,7 @@ fn builtin_palettes() -> Vec<ColorPalette> {
     list.push(pal(
         "ps1-warm",
         "PS1 Warm",
-        &["retro", "industrial", "warm"],
+        &["retro", "industrial", "warm", "32-color"],
         &[
             [18, 16, 20], [42, 36, 40], [74, 64, 62], [118, 104, 96],
             [170, 152, 138], [224, 210, 192], [68, 36, 24], [116, 60, 36],
@@ -740,6 +802,384 @@ fn builtin_palettes() -> Vec<ColorPalette> {
             hex_rgb(0xf6bd16), hex_rgb(0x2a9d8f), hex_rgb(0x1d3557), hex_rgb(0x457b9d),
             hex_rgb(0xe76f51), hex_rgb(0xd9d2c5),
         ],
+        PaletteSource::BuiltInCurated,
+    ));
+
+    // 4. Expanded High-Count Curated Palettes (6 x 32-color, 6 x 64-color, 6 x 128-color)
+
+    // --- 32-color curated palettes ---
+    list.push(pal(
+        "pico-extended-32",
+        "PICO-8 Extended 32",
+        &["32-color", "retro", "bold", "pixel-art"],
+        &[
+            hex_rgb(0x000000), hex_rgb(0x1d2b53), hex_rgb(0x7e2553), hex_rgb(0x008751),
+            hex_rgb(0xab5236), hex_rgb(0x5f574f), hex_rgb(0xc2c3c7), hex_rgb(0xfff1e8),
+            hex_rgb(0xff004d), hex_rgb(0xffa300), hex_rgb(0xffec27), hex_rgb(0x00e436),
+            hex_rgb(0x29adff), hex_rgb(0x83769c), hex_rgb(0xff77a8), hex_rgb(0xffccaa),
+            hex_rgb(0x291814), hex_rgb(0x111d35), hex_rgb(0x422136), hex_rgb(0x125359),
+            hex_rgb(0x742f29), hex_rgb(0x49333b), hex_rgb(0xa28879), hex_rgb(0xf3ef7d),
+            hex_rgb(0xbe1250), hex_rgb(0xff6c24), hex_rgb(0xa8e72e), hex_rgb(0x00b543),
+            hex_rgb(0x065ab5), hex_rgb(0x754665), hex_rgb(0xff6e59), hex_rgb(0xff9d81),
+        ],
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "sweet-canyon-32",
+        "Sweet Canyon 32",
+        &["32-color", "warm", "retro", "earth", "pixel-art"],
+        &build_ramps(
+            &[
+                (0x1e1318, 0x9b4d38, 0xf6ca98),
+                (0x2c141d, 0xd45142, 0xffd08a),
+                (0x102426, 0x2c7d74, 0xafe8ce),
+                (0x1e222e, 0x6f758a, 0xebe8dc),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "source-industrial-32",
+        "Source Industrial 32",
+        &["32-color", "retro", "industrial", "warm", "metallic"],
+        &build_ramps(
+            &[
+                (0x171a15, 0x5c6451, 0xc9cebe),
+                (0x261612, 0xa84c2b, 0xf5b84c),
+                (0x111921, 0x3b657a, 0x9ef0df),
+                (0x211b17, 0x7d6552, 0xe8dec8),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "nordic-frost-32",
+        "Nordic Frost 32",
+        &["32-color", "cold", "modern", "muted", "stone"],
+        &build_ramps(
+            &[
+                (0x0c1926, 0x3a7ca5, 0xddf4ff),
+                (0x161c24, 0x667385, 0xd9e1eb),
+                (0x0f211c, 0x366959, 0xa6dcc7),
+                (0x1f1d1b, 0x94795c, 0xf7e1b5),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "gothic-dungeon-32",
+        "Gothic Dungeon 32",
+        &["32-color", "cold", "horror", "retro", "stone"],
+        &build_ramps(
+            &[
+                (0x10111a, 0x565c73, 0xcfd6e6),
+                (0x1c0b12, 0x8a1c2b, 0xf0929a),
+                (0x1f1b13, 0x947e52, 0xf2ead0),
+                (0x170f21, 0x553b70, 0xb8d4b2),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "pastel-dream-32",
+        "Pastel Dream 32",
+        &["32-color", "pastel", "modern", "warm"],
+        &build_ramps(
+            &[
+                (0x6e4356, 0xe890a8, 0xffe6ee),
+                (0x6e5942, 0xf0c986, 0xfff8dc),
+                (0x3a615c, 0x8cd9c4, 0xe3fff7),
+                (0x4b4770, 0xa89ee6, 0xf0ebff),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    // --- 64-color curated palettes ---
+    list.push(pal(
+        "ega-full-64",
+        "EGA Full 64",
+        &["64-color", "retro", "bold", "classic"],
+        &build_ega_64(),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "retro-console-64",
+        "Retro Console 64",
+        &["64-color", "retro", "bold", "pixel-art"],
+        &build_ramps(
+            &[
+                (0x12141a, 0x767d8f, 0xf5f7fa),
+                (0x240b12, 0xcc2236, 0xffa6b0),
+                (0x29150c, 0xe87025, 0xffd19e),
+                (0x26200a, 0xe6b81c, 0xfff7a8),
+                (0x0c2414, 0x28a846, 0xb2ffb8),
+                (0x0a2124, 0x1ca8b8, 0xa8faff),
+                (0x0d152e, 0x2962e0, 0xa8c8ff),
+                (0x210d2e, 0x8f34d9, 0xe8b5ff),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "ps1-gritty-64",
+        "PS1 Gritty 64",
+        &["64-color", "retro", "industrial", "warm", "earth"],
+        &build_ramps(
+            &[
+                (0x121314, 0x525558, 0xc7cacd),
+                (0x211110, 0x7d362d, 0xd4968c),
+                (0x24160e, 0x8f4e27, 0xdca472),
+                (0x1a1e13, 0x5e6638, 0xbac292),
+                (0x241d14, 0x8c6d42, 0xdfd0a8),
+                (0x261d0c, 0xc48b26, 0xf5dc89),
+                (0x141d26, 0x4b6a82, 0xb6cad9),
+                (0x161a1f, 0x62707d, 0xd2dce6),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "material-studio-64",
+        "Material Studio 64",
+        &["64-color", "modern", "industrial", "metallic", "earth"],
+        &build_ramps(
+            &[
+                (0x171b20, 0x6f7a85, 0xdbe2e8),
+                (0x291e0e, 0xb88b3a, 0xfae39c),
+                (0x24160e, 0x7d4c30, 0xd9a882),
+                (0x1e1f1d, 0x787973, 0xdcdcd6),
+                (0x291512, 0x994235, 0xe09b8d),
+                (0x142112, 0x4c783c, 0xa8cf8e),
+                (0x261908, 0xd67418, 0xffd27d),
+                (0x0b2121, 0x1ea896, 0x9cf7e6),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "neon-synth-64",
+        "Neon Synth 64",
+        &["64-color", "neon", "modern", "bold", "sci-fi"],
+        &build_ramps(
+            &[
+                (0x0d0a1a, 0x4f4873, 0xe3e0ff),
+                (0x2b0722, 0xe61c8c, 0xffb3e6),
+                (0x2e0b14, 0xff4252, 0xffb8b0),
+                (0x2b1d07, 0xffaa1c, 0xfff599),
+                (0x12290a, 0x4ce62e, 0xc7ff9e),
+                (0x07242e, 0x00d4f5, 0xb3ffff),
+                (0x0b1236, 0x2e6bff, 0xa6ccff),
+                (0x1b0933, 0x8c2eff, 0xd9b3ff),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "botanical-earth-64",
+        "Botanical Earth 64",
+        &["64-color", "warm", "earth", "foliage", "muted"],
+        &build_ramps(
+            &[
+                (0x1c140f, 0x5c3e2c, 0xb8967d),
+                (0x211812, 0x735238, 0xc9af8f),
+                (0x261f16, 0x9e8158, 0xebdcc0),
+                (0x1b1e21, 0x626b73, 0xc5ccd1),
+                (0x192412, 0x6b943e, 0xcbe396),
+                (0x0e1f16, 0x2c6648, 0x8cc29e),
+                (0x26160e, 0xb85828, 0xf2b579),
+                (0x101f26, 0x3b768c, 0xa3d4e0),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    // --- 128-color curated palettes ---
+    list.push(pal(
+        "master-spectrum-128",
+        "Master Spectrum 128",
+        &["128-color", "modern", "bold", "pixel-art"],
+        &build_ramps(
+            &[
+                (0x0e0f12, 0x787b82, 0xf4f5f7),
+                (0x1a1614, 0x827870, 0xf2ece4),
+                (0x26090e, 0xd41c2c, 0xffa3aa),
+                (0x290e09, 0xe84a1c, 0xffb396),
+                (0x2b1608, 0xf0821c, 0xffd296),
+                (0x291e07, 0xf2b818, 0xffea94),
+                (0x242608, 0xd9db18, 0xfcff9e),
+                (0x182609, 0x8cd91e, 0xd4ff9e),
+                (0x0b2410, 0x29bf3e, 0xa6ffb3),
+                (0x09241a, 0x1cb87a, 0x9effda),
+                (0x082424, 0x14b3b8, 0x9efaff),
+                (0x081e29, 0x178ce0, 0x9edbff),
+                (0x0b172e, 0x265ce6, 0xa6c4ff),
+                (0x141030, 0x5c36e0, 0xc2b0ff),
+                (0x210d2e, 0xa32ed9, 0xe6adff),
+                (0x2b0a21, 0xe0288f, 0xffa8db),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "retro-vga-128",
+        "Retro VGA 128",
+        &["128-color", "retro", "classic", "bold"],
+        &build_ramps(
+            &[
+                (0x0c0c0e, 0x5e5e64, 0xdedee4),
+                (0x171a1f, 0x707b87, 0xe2eaf2),
+                (0x21140c, 0x734427, 0xcfa078),
+                (0x261410, 0x964532, 0xe39c88),
+                (0x24110b, 0x8a381e, 0xd9875e),
+                (0x24090c, 0xa61c28, 0xf2858e),
+                (0x291107, 0xdb4e14, 0xffb366),
+                (0x261d08, 0xc4951a, 0xfce47e),
+                (0x211e12, 0x998c58, 0xe6dbb2),
+                (0x181f0e, 0x597332, 0xb0cc7c),
+                (0x0e1f12, 0x2c7840, 0x8cd49b),
+                (0x0c211c, 0x267a6e, 0x8ad6cb),
+                (0x121d24, 0x3b6a82, 0x9ec9de),
+                (0x0e1226, 0x2e4594, 0x9bb0f0),
+                (0x1c0e24, 0x6b328a, 0xc794e0),
+                (0x291a16, 0xb07563, 0xf7d6c4),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "ps1-world-128",
+        "PS1 World 128",
+        &["128-color", "retro", "industrial", "warm", "earth"],
+        &build_ramps(
+            &[
+                (0x111214, 0x45484d, 0x9fa3a8),
+                (0x1c1d1b, 0x6e706a, 0xd4d6ce),
+                (0x21100e, 0x7a342c, 0xc7847a),
+                (0x26211c, 0x9c8e7c, 0xebe3d5),
+                (0x24150d, 0x8c5432, 0xd9a67e),
+                (0x1a110b, 0x543624, 0xa88268),
+                (0x24140b, 0x96441d, 0xde8e59),
+                (0x0e211b, 0x347d6c, 0x96d6c3),
+                (0x261f0a, 0xcfa124, 0xfaea8c),
+                (0x132110, 0x467332, 0x9ec77f),
+                (0x1e1812, 0x5c4b39, 0xad9982),
+                (0x0f1a1f, 0x2d5866, 0x85b6c2),
+                (0x121f26, 0x507d94, 0xbde0f0),
+                (0x290b17, 0xd4265c, 0xff9ec2),
+                (0x2b1b15, 0xb57a62, 0xf5cfb8),
+                (0x161a11, 0x53613c, 0xaeb88f),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "pbr-materials-128",
+        "PBR Materials 128",
+        &["128-color", "modern", "industrial", "metallic", "stone"],
+        &build_ramps(
+            &[
+                (0x1f1f21, 0x7d7e80, 0xe2e3e6),
+                (0x1a1e24, 0x7a8594, 0xdce4ed),
+                (0x14171c, 0x4a5361, 0xa4b0bf),
+                (0x29150d, 0xb86642, 0xf0b594),
+                (0x29200e, 0xb5913d, 0xf2de94),
+                (0x1c120c, 0x5e3b28, 0xb0846a),
+                (0x261b12, 0xa67c53, 0xe6caa6),
+                (0x24120f, 0x8c3b2e, 0xd48c7d),
+                (0x24211b, 0x999182, 0xe6dfd3),
+                (0x181c21, 0x5b6775, 0xb8c3cf),
+                (0x162112, 0x4f783a, 0xa5cf8a),
+                (0x111926, 0x3b587d, 0x99b3d4),
+                (0x21140e, 0x78442a, 0xc79272),
+                (0x291610, 0xad5839, 0xeba688),
+                (0x2e1c16, 0xb87e65, 0xf7d8c6),
+                (0x0a211f, 0x1eb8a3, 0x9ef7ea),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "pastel-painter-128",
+        "Pastel Painter 128",
+        &["128-color", "pastel", "modern", "warm"],
+        &build_ramps(
+            &[
+                (0x5c5552, 0xbab0aa, 0xf7f2ee),
+                (0x4d565e, 0xa4b3bf, 0xedf4fa),
+                (0x70434e, 0xe896a6, 0xffe6eb),
+                (0x734a43, 0xf0a18e, 0xffe8e0),
+                (0x70533d, 0xf2b988, 0xffeedb),
+                (0x6e6046, 0xedd6a6, 0xfff8e6),
+                (0x6b643b, 0xf0e088, 0xfffcd6),
+                (0x4e633d, 0xb7de92, 0xefffde),
+                (0x425e49, 0x9ec9a6, 0xe6fae8),
+                (0x3a5e58, 0x8fd6c9, 0xe0fff9),
+                (0x3c586b, 0x94c9e8, 0xe3f6ff),
+                (0x464e73, 0x9fb0eb, 0xe8eeff),
+                (0x544670, 0xb8a3eb, 0xf0ebff),
+                (0x66456e, 0xd99ee6, 0xfbe8ff),
+                (0x6b475d, 0xdba1c4, 0xffe8f6),
+                (0x594a47, 0xb39a94, 0xf2e6e4),
+            ],
+            8,
+        ),
+        PaletteSource::BuiltInCurated,
+    ));
+
+    list.push(pal(
+        "horror-noir-128",
+        "Horror Noir 128",
+        &["128-color", "cold", "horror", "muted", "retro"],
+        &build_ramps(
+            &[
+                (0x070709, 0x3b3d42, 0xa6aab2),
+                (0x0d1114, 0x4b565e, 0xb8c5cf),
+                (0x070b17, 0x22365c, 0x7e96bd),
+                (0x0e131a, 0x3f4e61, 0x9baab8),
+                (0x140b17, 0x4f2c54, 0xa37fa6),
+                (0x12091c, 0x492a6e, 0x9b7cc2),
+                (0x170609, 0x6b141e, 0xc76972),
+                (0x1f0a0c, 0x85292d, 0xd18282),
+                (0x1c0f0a, 0x733922, 0xbd7f60),
+                (0x17110c, 0x59412e, 0xa3876f),
+                (0x14170c, 0x4f592c, 0x9da672),
+                (0x0c170f, 0x2f5436, 0x7ba381),
+                (0x091617, 0x275759, 0x75a6a6),
+                (0x14161a, 0x545963, 0xb0b6c2),
+                (0x1a150e, 0x6e5a3e, 0xc4b08e),
+                (0x1c1a16, 0x857d6e, 0xe3dccb),
+            ],
+            8,
+        ),
         PaletteSource::BuiltInCurated,
     ));
 

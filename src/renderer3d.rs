@@ -245,6 +245,96 @@ fn to_u8(v: f32) -> u8 {
 }
 
 #[inline]
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    let clamped = c.clamp(0.0, 1.0);
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let x = c.max(0.0);
+    if x <= 0.0031308 {
+        (x * 12.92).clamp(0.0, 1.0)
+    } else {
+        (1.055 * x.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn aces_tonemap_f32(v: f32) -> f32 {
+    let x = v.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn env_brdf_approx(roughness: f32, ndotv: f32) -> [f32; 2] {
+    let r0 = roughness * -1.0 + 1.0;
+    let r1 = roughness * -0.0275 + 0.0425;
+    let r2 = roughness * -0.572 + 1.04;
+    let r3 = roughness * 0.022 - 0.04;
+    let a004 = (r0 * r0).min((-9.28 * ndotv).exp2()) * r0 + r1;
+    [-1.04 * a004 + r2, 1.04 * a004 + r3]
+}
+
+fn sample_godot_sky_linear(
+    dir: Vec3,
+    rough: f32,
+    env_rot: f32,
+    light_dir: Vec3,
+    lc: [f32; 3],
+    l_int: f32,
+) -> [f32; 3] {
+    let (sn, cs) = env_rot.sin_cos();
+    let rd = Vec3::new(dir.x * cs - dir.z * sn, dir.y, dir.x * sn + dir.z * cs).normalize_or(dir);
+
+    let sky_top = [0.1221f32, 0.1746, 0.2623];
+    let sky_horizon = [0.3763f32, 0.3864, 0.4072];
+    let gnd_bottom = [0.0331f32, 0.0242, 0.0160];
+
+    let sharp = if rd.y >= 0.0 {
+        let t = rd.y.max(1e-5).powf(0.15);
+        [
+            lerp(sky_horizon[0], sky_top[0], t),
+            lerp(sky_horizon[1], sky_top[1], t),
+            lerp(sky_horizon[2], sky_top[2], t),
+        ]
+    } else {
+        let t = (-rd.y).max(1e-5).powf(0.20);
+        [
+            lerp(sky_horizon[0], gnd_bottom[0], t),
+            lerp(sky_horizon[1], gnd_bottom[1], t),
+            lerp(sky_horizon[2], gnd_bottom[2], t),
+        ]
+    };
+
+    let h_t = (rd.y * 0.5 + 0.5).clamp(0.0, 1.0);
+    let hemi = [
+        lerp(0.115, 0.210, h_t),
+        lerp(0.112, 0.245, h_t),
+        lerp(0.118, 0.310, h_t),
+    ];
+    let az = lerp(
+        (0.92 + 0.12 * rd.x + 0.08 * rd.z).clamp(0.78, 1.12),
+        1.0,
+        rough,
+    );
+
+    let sun_dot = dir.dot(light_dir).max(0.0);
+    let sun_exp = lerp(96.0, 3.0, rough);
+    let sun_glow = sun_dot.max(1e-5).powf(sun_exp) * lerp(0.55, 0.04, rough) * l_int;
+
+    [
+        lerp(sharp[0], hemi[0], rough * 0.70) * az + lc[0] * sun_glow,
+        lerp(sharp[1], hemi[1], rough * 0.70) * az + lc[1] * sun_glow,
+        lerp(sharp[2], hemi[2], rough * 0.70) * az + lc[2] * sun_glow,
+    ]
+}
+
+#[inline]
 fn shade_pixel(
     sampled: SampledPbr,
     surf_n: Vec3,
@@ -312,49 +402,95 @@ fn shade_pixel(
     let world_n = (t * sampled.normal[0] + b * sampled.normal[1] + n * sampled.normal[2])
         .normalize_or(n);
 
-    let ndotl = world_n.dot(light_dir).max(0.0);
-    let h_vec = (light_dir + view_dir).normalize_or(world_n);
-    let ndoth = world_n.dot(h_vec).max(0.0);
-
     let rough = sampled.roughness.clamp(0.04, 1.0);
     let metal = sampled.metallic.clamp(0.0, 1.0);
     let ao = sampled.ao.clamp(0.0, 1.0);
 
-    let shininess = 4.0 + (1.0 - rough) * (1.0 - rough) * 90.0;
-    let spec_pow = ndoth.powf(shininess) * (0.15 + (1.0 - rough) * 0.85);
+    let albedo_lin = [
+        srgb_to_linear_f32(sampled.diffuse[0]),
+        srgb_to_linear_f32(sampled.diffuse[1]),
+        srgb_to_linear_f32(sampled.diffuse[2]),
+    ];
+    let emi_lin = [
+        srgb_to_linear_f32(sampled.emission[0]),
+        srgb_to_linear_f32(sampled.emission[1]),
+        srgb_to_linear_f32(sampled.emission[2]),
+    ];
+    let intensity = state.light_intensity.max(0.0);
+    let lc = [
+        srgb_to_linear_f32(state.light_color[0].clamp(0.0, 1.0)) * state.light_color[0].max(1.0),
+        srgb_to_linear_f32(state.light_color[1].clamp(0.0, 1.0)) * state.light_color[1].max(1.0),
+        srgb_to_linear_f32(state.light_color[2].clamp(0.0, 1.0)) * state.light_color[2].max(1.0),
+    ];
 
-    let diff_weight = 1.0 - metal * 0.78;
-    let env_dir = Vec3::new(opts.env_rotation.cos(), 0.45, opts.env_rotation.sin()).normalize_or(Vec3::Y);
-    let env_fill = 0.7 + 0.3 * world_n.dot(env_dir);
+    let ndotl = world_n.dot(light_dir).max(0.0);
+    let ndotv = world_n.dot(view_dir).max(0.001);
+    let h_vec = (light_dir + view_dir).normalize_or(world_n);
+    let ndoth = world_n.dot(h_vec).max(0.0);
+    let vdoth = view_dir.dot(h_vec).max(0.0);
+
+    let pi = std::f32::consts::PI;
+    let a = rough * rough;
+    let a2 = (a * a).max(0.0001);
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d_term = a2 / (pi * denom * denom).max(1e-6);
+
+    let ggx_v = ndotl * (ndotv * ndotv * (1.0 - a2) + a2).sqrt();
+    let ggx_l = ndotv * (ndotl * ndotl * (1.0 - a2) + a2).sqrt();
+    let vis = 0.5 / (ggx_v + ggx_l).max(1e-5);
+
+    let fresnel_pow = (1.0 - vdoth).max(0.0).powf(5.0);
+    let f0 = [
+        lerp(0.04, albedo_lin[0], metal),
+        lerp(0.04, albedo_lin[1], metal),
+        lerp(0.04, albedo_lin[2], metal),
+    ];
+    let f = [
+        f0[0] + (1.0 - f0[0]) * fresnel_pow,
+        f0[1] + (1.0 - f0[1]) * fresnel_pow,
+        f0[2] + (1.0 - f0[2]) * fresnel_pow,
+    ];
+    let direct_scale = intensity * pi * ndotl;
+    let dv = d_term * vis;
+    let direct = [
+        (((1.0 - f[0]) * (1.0 - metal) * albedo_lin[0] / pi) + dv * f[0]) * lc[0] * direct_scale,
+        (((1.0 - f[1]) * (1.0 - metal) * albedo_lin[1] / pi) + dv * f[1]) * lc[1] * direct_scale,
+        (((1.0 - f[2]) * (1.0 - metal) * albedo_lin[2] / pi) + dv * f[2]) * lc[2] * direct_scale,
+    ];
+
+    let refl_dir = (world_n * (2.0 * world_n.dot(view_dir)) - view_dir).normalize_or(world_n);
+    let env_rot = if opts.env_rotation.is_finite() {
+        opts.env_rotation
+    } else {
+        0.0
+    };
+    let spec_env = sample_godot_sky_linear(refl_dir, rough, env_rot, light_dir, lc, intensity);
+    let diff_env = sample_godot_sky_linear(world_n, 1.0, env_rot, light_dir, lc, intensity);
+
+    let brdf_ab = env_brdf_approx(rough, ndotv);
+    let spec_ao = ((ndotv + ao).max(1e-5).powf((-16.0 * rough - 1.0).exp2()) - 1.0 + ao).clamp(0.0, 1.0);
+    let ibl_f_pow = (1.0 - ndotv).max(0.0).powf(5.0);
     let amb_base = if opts.ambient_strength.is_finite() {
         opts.ambient_strength.clamp(0.0, 1.5)
     } else {
         0.24
     };
-    let amb = amb_base * env_fill * ao;
-    let intensity = state.light_intensity.max(0.0);
+    let env_energy = amb_base * (1.0 / 0.24);
     let exposure = if opts.exposure.is_finite() {
         opts.exposure.clamp(0.1, 4.0)
     } else {
         1.0
     };
-    let lc = state.light_color;
 
-    let ar = sampled.diffuse[0];
-    let ag = sampled.diffuse[1];
-    let ab = sampled.diffuse[2];
-
-    let spec_base = spec_pow * 1.4 * intensity;
-    let spec_r = (0.04 * (1.0 - metal) + ar * metal) * spec_base * lc[0];
-    let spec_g = (0.04 * (1.0 - metal) + ag * metal) * spec_base * lc[1];
-    let spec_b = (0.04 * (1.0 - metal) + ab * metal) * spec_base * lc[2];
-
-    let lit_term = amb + ndotl * 0.92 * ao * intensity;
-    let r = (ar * diff_weight * lit_term * lc[0] + spec_r + sampled.emission[0]) * exposure;
-    let g = (ag * diff_weight * lit_term * lc[1] + spec_g + sampled.emission[1]) * exposure;
-    let b = (ab * diff_weight * lit_term * lc[2] + spec_b + sampled.emission[2]) * exposure;
-
-    [to_u8(r), to_u8(g), to_u8(b)]
+    let mut out_rgb = [0u8; 3];
+    for c in 0..3 {
+        let spec_ibl = spec_env[c] * (f0[c] * brdf_ab[0] + brdf_ab[1]) * spec_ao;
+        let f_ibl = f0[c] + ((1.0 - rough).max(f0[c]) - f0[c]) * ibl_f_pow;
+        let diff_ibl = (1.0 - f_ibl) * (1.0 - metal) * albedo_lin[c] * diff_env[c] * ao;
+        let hdr = (direct[c] + (diff_ibl + spec_ibl) * env_energy + emi_lin[c]) * exposure;
+        out_rgb[c] = to_u8(linear_to_srgb_f32(aces_tonemap_f32(hdr)));
+    }
+    out_rgb
 }
 
 fn draw_wireframe_line(
@@ -780,5 +916,87 @@ mod tests {
         tile_state.tiling = 3.0;
         let tile_img = render_scene_rgba(&[mesh], &maps, &tile_state, 64, 64, bg);
         assert_ne!(base_img, tile_img);
+    }
+
+    #[test]
+    fn pbr_ggx_roughness_metallic_and_ibl_behave_physically() {
+        let state = Viewport3DState::default();
+        let opts = ViewportOptions::default();
+        let surf_n = Vec3::Y;
+        let surf_t = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        let light_dir = state.light_direction();
+        // View pointing near the half-vector so specular reflection is strong
+        let view_dir = Vec3::new(0.0, 0.85, 0.52).normalize_or(Vec3::Y);
+
+        let mk_sample = |roughness: f32, metallic: f32, ao: f32| SampledPbr {
+            diffuse: [0.85, 0.85, 0.85],
+            height: 0.5,
+            normal: [0.0, 0.0, 1.0],
+            roughness,
+            metallic,
+            ao,
+            emission: [0.0, 0.0, 0.0],
+        };
+
+        // 1. Glossy (rough=0.1) vs Matte (rough=0.9) on specular grazing angle differs cleanly
+        let glossy = shade_pixel(
+            mk_sample(0.10, 0.0, 1.0),
+            surf_n,
+            surf_t,
+            view_dir,
+            light_dir,
+            &state,
+            &opts,
+        );
+        let matte = shade_pixel(
+            mk_sample(0.90, 0.0, 1.0),
+            surf_n,
+            surf_t,
+            view_dir,
+            light_dir,
+            &state,
+            &opts,
+        );
+        assert_ne!(glossy, matte);
+
+        // 2. Pure metal on shadow side reflects Godot ProceduralSky IBL (non-black!) & responds to env_rotation & AO
+        let shadow_light = Vec3::new(0.0, -1.0, 0.0);
+        let metal_lit_ibl = shade_pixel(
+            mk_sample(0.20, 1.0, 1.0),
+            Vec3::new(0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+            Vec3::new(-0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            shadow_light,
+            &state,
+            &opts,
+        );
+        assert!(
+            metal_lit_ibl[0] > 20 || metal_lit_ibl[1] > 20 || metal_lit_ibl[2] > 20,
+            "pure metal should reflect sky IBL even when direct light is behind: {metal_lit_ibl:?}"
+        );
+
+        let mut opts_rot = opts.clone();
+        opts_rot.env_rotation = 2.2;
+        let metal_rot = shade_pixel(
+            mk_sample(0.20, 1.0, 1.0),
+            Vec3::new(0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+            Vec3::new(-0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            shadow_light,
+            &state,
+            &opts_rot,
+        );
+        assert_ne!(metal_lit_ibl, metal_rot);
+
+        let metal_occluded = shade_pixel(
+            mk_sample(0.20, 1.0, 0.2),
+            Vec3::new(0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+            Vec3::new(-0.7, 0.7, 0.0).normalize_or(Vec3::Y),
+            shadow_light,
+            &state,
+            &opts,
+        );
+        assert!(metal_occluded[0] < metal_lit_ibl[0]);
     }
 }

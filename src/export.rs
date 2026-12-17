@@ -733,32 +733,70 @@ pub fn export_texture_set_with_mask(
     )
 }
 
+/// Walks ancestors of `dir` for a `project.godot` marker and returns the matching `res://...`
+/// resource folder prefix, or `None` when exporting outside a Godot project.
+pub fn detect_godot_res_prefix(dir: &Path) -> Option<String> {
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        if anc.join("project.godot").is_file() {
+            let rel = dir.strip_prefix(anc).ok()?;
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                if let std::path::Component::Normal(s) = comp {
+                    parts.push(s.to_string_lossy().into_owned());
+                }
+            }
+            return Some(if parts.is_empty() {
+                "res://".to_string()
+            } else {
+                format!("res://{}", parts.join("/"))
+            });
+        }
+    }
+    None
+}
+
+/// Resolves the Godot texture path prefix for `.tres` exports: uses detected `res://...` inside a
+/// Godot project, empty relative paths outside a Godot project when `auto_detect` is enabled, or
+/// `manual_prefix` verbatim when `auto_detect` is disabled.
+pub fn resolve_godot_export_prefix(dir: &Path, manual_prefix: &str, auto_detect: bool) -> String {
+    if auto_detect {
+        detect_godot_res_prefix(dir).unwrap_or_default()
+    } else {
+        manual_prefix.to_string()
+    }
+}
+
 /// Generate a strict Godot 4.4–4.8+ `StandardMaterial3D` `.tres` resource string
 /// containing only enabled channels in `mask` and custom suffixes in `options`.
 pub fn generate_godot_tres_with_mask(
     asset_name: &str,
-    params: &ChannelParams,
+    _params: &ChannelParams,
     fmt: ImageExportFormat,
     nearest_filter: bool,
     tex_res_prefix: &str,
     mask: &ChannelMask,
     options: &ExportOptions,
 ) -> String {
-    let mut p = params.clone();
-    p.sanitize_finite();
-
     let base = sanitize_asset_name(asset_name);
     let ext = fmt.extension();
     let clean_prefix: String = tex_res_prefix
         .chars()
         .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != ';')
         .collect();
-    let prefix = clean_prefix.trim_end_matches('/');
+    let prefix = clean_prefix.trim();
     let tex_path = |suffix: &str| -> String {
-        if prefix.is_empty() {
+        if prefix.is_empty() || prefix == "." || prefix == "./" {
             format!("{base}{suffix}.{ext}")
         } else {
-            format!("{prefix}/{base}{suffix}.{ext}")
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed == "res:" {
+                format!("res://{base}{suffix}.{ext}")
+            } else {
+                format!("{trimmed}/{base}{suffix}.{ext}")
+            }
         }
     };
 
@@ -853,6 +891,7 @@ pub fn generate_godot_tres_with_mask(
             resource_props.push("metallic_texture_channel = 2".to_string());
         }
         if mask.roughness {
+            resource_props.push("roughness = 1.0".to_string());
             resource_props.push(format!("roughness_texture = ExtResource(\"{orm_id}\")"));
             resource_props.push("roughness_texture_channel = 1".to_string());
         }
@@ -879,6 +918,7 @@ pub fn generate_godot_tres_with_mask(
             ext_resources.push(format!(
                 "[ext_resource type=\"Texture2D\" path=\"{path}\" id=\"{rgh_id}\"]"
             ));
+            resource_props.push("roughness = 1.0".to_string());
             resource_props.push(format!("roughness_texture = ExtResource(\"{rgh_id}\")"));
         }
         if mask.ao {
@@ -908,7 +948,8 @@ pub fn generate_godot_tres_with_mask(
             "[ext_resource type=\"Texture2D\" path=\"{path}\" id=\"{nrm_id}\"]"
         ));
         resource_props.push("normal_enabled = true".to_string());
-        resource_props.push(format!("normal_scale = {:.2}", p.normal_strength));
+        // Normal strength is already baked into the exported normal map (matches GLB 1:1).
+        resource_props.push("normal_scale = 1.00".to_string());
         resource_props.push(format!("normal_texture = ExtResource(\"{nrm_id}\")"));
     }
 
@@ -937,10 +978,8 @@ pub fn generate_godot_tres_with_mask(
         ));
         resource_props.push("emission_enabled = true".to_string());
         resource_props.push(format!("emission_texture = ExtResource(\"{emi_id}\")"));
-        resource_props.push(format!(
-            "emission_energy_multiplier = {:.2}",
-            p.emission_strength
-        ));
+        // Emission strength is already baked into the exported emission texture (matches GLB 1:1).
+        resource_props.push("emission_energy_multiplier = 1.00".to_string());
     }
 
     if (g.uv1_scale[0] - 1.0).abs() > 1e-3 || (g.uv1_scale[1] - 1.0).abs() > 1e-3 {
@@ -1075,15 +1114,12 @@ pub fn export_godot_tres(
 /// in `mask` and custom suffixes in `options`, with zero dangling node links.
 pub fn generate_blender_py_with_mask(
     asset_name: &str,
-    params: &ChannelParams,
+    _params: &ChannelParams,
     fmt: ImageExportFormat,
     nearest_filter: bool,
     mask: &ChannelMask,
     options: &ExportOptions,
 ) -> String {
-    let mut p = params.clone();
-    p.sanitize_finite();
-
     let base = sanitize_asset_name(asset_name);
     let ext = fmt.extension();
     let interp = if nearest_filter { "Closest" } else { "Linear" };
@@ -1163,11 +1199,10 @@ ao_mix.inputs[0].default_value = 1.0\n\n",
     }
 
     if mask.normal {
-        out.push_str(&format!(
+        out.push_str(
             "nrm_map = nodes.new(\"ShaderNodeNormalMap\")\n\
-nrm_map.inputs[\"Strength\"].default_value = {:.2}\n\n",
-            p.normal_strength
-        ));
+nrm_map.inputs[\"Strength\"].default_value = 1.00\n\n",
+        );
     }
 
     if mask.diffuse && mask.ao {
@@ -1198,11 +1233,10 @@ links.new(nrm_map.outputs[\"Normal\"], bsdf.inputs[\"Normal\"])\n",
     }
 
     if mask.emission {
-        out.push_str(&format!(
+        out.push_str(
             "links.new(emi.outputs[\"Color\"], bsdf.inputs[\"Emission Color\"])\n\
-bsdf.inputs[\"Emission Strength\"].default_value = {:.2}\n",
-            p.emission_strength
-        ));
+bsdf.inputs[\"Emission Strength\"].default_value = 1.00\n",
+        );
     }
 
     out
@@ -2091,6 +2125,7 @@ mod tests {
                 vertex_color_use_as_albedo: true,
                 disable_fog: true,
                 disable_ambient_light: true,
+                ..GodotMaterialSettings::default()
             },
             ..ExportOptions::default()
         };
@@ -2131,5 +2166,70 @@ mod tests {
         assert!(tres.contains("uv1_world_triplanar = true\n"));
         assert!(tres.contains("texture_filter = 4\n"));
         assert!(tres.contains("texture_repeat = false\n"));
+    }
+
+    #[test]
+    fn godot_tres_res_root_and_relative_paths_and_unit_scales() {
+        let mut params = ChannelParams::default();
+        params.normal_strength = 3.25;
+        params.emission_strength = 2.5;
+
+        // 1. "res://" root must keep double slash (never "res:/crate_diffuse.png")
+        let res_root = generate_godot_tres_with_mask(
+            "crate",
+            &params,
+            ImageExportFormat::Png,
+            false,
+            "res://",
+            &ChannelMask::all(),
+            &ExportOptions::default(),
+        );
+        assert!(res_root.contains("path=\"res://crate_diffuse.png\""));
+        assert!(!res_root.contains("path=\"res:/crate"));
+        assert!(res_root.contains("roughness = 1.0\n"));
+        assert!(res_root.contains("normal_scale = 1.00\n"));
+        assert!(res_root.contains("emission_energy_multiplier = 1.00\n"));
+
+        // 2. Empty prefix emits clean sibling relative paths
+        let rel = generate_godot_tres_with_mask(
+            "crate",
+            &params,
+            ImageExportFormat::Png,
+            true,
+            "",
+            &ChannelMask::all(),
+            &ExportOptions::default(),
+        );
+        assert!(rel.contains("path=\"crate_diffuse.png\""));
+        assert!(rel.contains("path=\"crate_orm.png\""));
+        assert!(rel.contains("path=\"crate_normal.png\""));
+
+        // 3. Godot project root auto-detection
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("loose_export");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(detect_godot_res_prefix(&outside), None);
+        assert_eq!(resolve_godot_export_prefix(&outside, "res://textures", true), "");
+        assert_eq!(
+            resolve_godot_export_prefix(&outside, "res://textures", false),
+            "res://textures"
+        );
+
+        let proj_root = tmp.path().join("godot_proj");
+        let nested = proj_root.join("assets").join("materials").join("crate");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(proj_root.join("project.godot"), "[application]\n").unwrap();
+        assert_eq!(
+            detect_godot_res_prefix(&proj_root),
+            Some("res://".to_string())
+        );
+        assert_eq!(
+            detect_godot_res_prefix(&nested),
+            Some("res://assets/materials/crate".to_string())
+        );
+        assert_eq!(
+            resolve_godot_export_prefix(&nested, "res://textures", true),
+            "res://assets/materials/crate"
+        );
     }
 }

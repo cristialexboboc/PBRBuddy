@@ -107,7 +107,7 @@ fn default_library_has_ms_paint_28_active_plus_all_aseprite_and_curated_palettes
         assert!(!found.tags.is_empty(), "{name} should have tags");
     }
 
-    assert_eq!(lib.palettes.len(), 1 + 22 + 20);
+    assert_eq!(lib.palettes.len(), 1 + 22 + 20 + 18);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn palette_library_crud_and_sanitize_invariants() {
     };
     empty.sanitize();
     assert_eq!(empty.active_palette_id, "ms-paint-28");
-    assert_eq!(empty.palettes.len(), 1 + 22 + 20);
+    assert_eq!(empty.palettes.len(), 1 + 22 + 20 + 18);
 }
 
 #[test]
@@ -473,4 +473,106 @@ fn ui_palette_headless_helpers_and_render_smoke() {
         let output = ctx.end_pass();
         assert!(!output.shapes.is_empty());
     }
+}
+
+#[test]
+fn expanded_32_64_128_color_palettes_have_exact_unique_counts_and_tags() {
+    use std::collections::HashSet;
+
+    let mut lib = PaletteLibrary::default();
+    let expected = [
+        ("pico-extended-32", "PICO-8 Extended 32", 32usize, "32-color"),
+        ("sweet-canyon-32", "Sweet Canyon 32", 32, "32-color"),
+        ("source-industrial-32", "Source Industrial 32", 32, "32-color"),
+        ("nordic-frost-32", "Nordic Frost 32", 32, "32-color"),
+        ("gothic-dungeon-32", "Gothic Dungeon 32", 32, "32-color"),
+        ("pastel-dream-32", "Pastel Dream 32", 32, "32-color"),
+        ("ega-full-64", "EGA Full 64", 64, "64-color"),
+        ("retro-console-64", "Retro Console 64", 64, "64-color"),
+        ("ps1-gritty-64", "PS1 Gritty 64", 64, "64-color"),
+        ("material-studio-64", "Material Studio 64", 64, "64-color"),
+        ("neon-synth-64", "Neon Synth 64", 64, "64-color"),
+        ("botanical-earth-64", "Botanical Earth 64", 64, "64-color"),
+        ("master-spectrum-128", "Master Spectrum 128", 128, "128-color"),
+        ("retro-vga-128", "Retro VGA 128", 128, "128-color"),
+        ("ps1-world-128", "PS1 World 128", 128, "128-color"),
+        ("pbr-materials-128", "PBR Materials 128", 128, "128-color"),
+        ("pastel-painter-128", "Pastel Painter 128", 128, "128-color"),
+        ("horror-noir-128", "Horror Noir 128", 128, "128-color"),
+    ];
+
+    for (id, name, count, size_tag) in expected {
+        let p = lib
+            .palette_by_id(id)
+            .unwrap_or_else(|| panic!("Missing expanded palette '{id}'"));
+        assert_eq!(p.name, name);
+        assert_eq!(p.source, PaletteSource::BuiltInCurated, "{id}");
+        assert_eq!(p.colors.len(), count, "{id} count");
+        assert!(
+            p.tags.contains(&size_tag.to_string()),
+            "{id} missing size tag '{size_tag}'"
+        );
+        let uniq: HashSet<[u8; 3]> = p.colors.iter().copied().collect();
+        assert_eq!(
+            uniq.len(),
+            count,
+            "{id} contains duplicate colors ({} unique of {count})",
+            uniq.len()
+        );
+    }
+
+    // Tag filters return exact sizes
+    let p32 = lib.filter("", &["32-color".to_string()]);
+    assert!(p32.len() >= 10);
+    assert!(p32.iter().all(|p| p.colors.len() == 32));
+
+    let p64 = lib.filter("", &["64-color".to_string()]);
+    assert!(p64.len() >= 9);
+    assert!(p64.iter().all(|p| p.colors.len() == 64));
+
+    let p128 = lib.filter("", &["128-color".to_string()]);
+    assert!(p128.len() >= 6);
+    assert!(p128.iter().all(|p| p.colors.len() == 128));
+
+    // EGA Full 64 contains all 64 exact 6-bit RGB combinations
+    let ega = lib.palette_by_id("ega-full-64").unwrap();
+    for &r in &[0x00u8, 0x55, 0xAA, 0xFF] {
+        for &g in &[0x00u8, 0x55, 0xAA, 0xFF] {
+            for &b in &[0x00u8, 0x55, 0xAA, 0xFF] {
+                assert!(
+                    ega.colors.contains(&[r, g, b]),
+                    "EGA Full 64 missing [{r:#04X}, {g:#04X}, {b:#04X}]"
+                );
+            }
+        }
+    }
+
+    // Selecting a 128-color palette renders cleanly in headless egui
+    assert!(lib.select_palette("master-spectrum-128"));
+    let mut state = PaletteUiState {
+        expanded: true,
+        ..PaletteUiState::default()
+    };
+    let ctx = egui::Context::default();
+    let pal = ThemePalette::for_theme(ThemeId::VguiClassic);
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::Vec2::new(320.0, 640.0),
+    ));
+    ctx.begin_pass(raw);
+    egui::CentralPanel::default().show(&ctx, |ui| {
+        let _ = render_palette_panel(
+            ui,
+            &pal,
+            &mut lib,
+            &mut state,
+            [255, 0, 0, 255],
+            [0, 0, 0, 255],
+            None,
+            Some(&ctx),
+        );
+    });
+    let output = ctx.end_pass();
+    assert!(!output.shapes.is_empty());
 }

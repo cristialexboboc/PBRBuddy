@@ -1,7 +1,9 @@
 use eframe::egui;
 
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
-use crate::types::{ChannelMask, ChannelParams, NormalFilterKernel, NormalKernel, PbrGeneratorOptions};
+use crate::types::{
+    ChannelId, ChannelMask, ChannelParams, NormalFilterKernel, NormalKernel, PbrGeneratorOptions,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PbrPanelOutcome {
@@ -9,6 +11,7 @@ pub struct PbrPanelOutcome {
     pub options_changed: bool,
     pub channels_changed: bool,
     pub dragging_slider: bool,
+    pub solo_changed: bool,
 }
 
 const MASK_DIFFUSE_NORMAL: ChannelMask = ChannelMask {
@@ -34,12 +37,19 @@ const MASK_PBR_CORE: ChannelMask = ChannelMask {
 fn slider_f32(
     ui: &mut egui::Ui,
     val: &mut f32,
+    default_val: f32,
     range: std::ops::RangeInclusive<f32>,
     label: &str,
     changed: &mut bool,
     dragging: &mut bool,
 ) {
-    let resp = ui.add(egui::Slider::new(val, range).text(label));
+    let resp = ui
+        .add(egui::Slider::new(val, range).text(label))
+        .on_hover_text(format!("Right-click to reset ({default_val:.2})"));
+    if resp.secondary_clicked() {
+        *val = default_val;
+        *changed = true;
+    }
     *changed |= resp.changed();
     *dragging |= resp.dragged();
 }
@@ -47,25 +57,44 @@ fn slider_f32(
 fn slider_u32(
     ui: &mut egui::Ui,
     val: &mut u32,
+    default_val: u32,
     range: std::ops::RangeInclusive<u32>,
     label: &str,
     changed: &mut bool,
     dragging: &mut bool,
 ) {
-    let resp = ui.add(egui::Slider::new(val, range).text(label));
+    let resp = ui
+        .add(egui::Slider::new(val, range).text(label))
+        .on_hover_text(format!("Right-click to reset ({default_val})"));
+    if resp.secondary_clicked() {
+        *val = default_val;
+        *changed = true;
+    }
     *changed |= resp.changed();
     *dragging |= resp.dragged();
+}
+
+struct ChannelSectionOutcome {
+    reset_clicked: bool,
+    channels_changed: bool,
+    solo_changed: bool,
 }
 
 fn render_channel_section(
     ui: &mut egui::Ui,
     id_salt: &str,
     title: &str,
+    channel: ChannelId,
     enabled: &mut bool,
-    channels_changed: &mut bool,
+    solo: &mut Option<&mut ChannelId>,
     pal: &ThemePalette,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> ChannelSectionOutcome {
+    let mut header = ChannelSectionOutcome {
+        reset_clicked: false,
+        channels_changed: false,
+        solo_changed: false,
+    };
     vgui_panel_frame(pal, true).show(ui, |ui| {
         let id = ui.make_persistent_id(id_salt);
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -94,7 +123,25 @@ fn render_channel_section(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.checkbox(enabled, "Enabled").changed() {
-                    *channels_changed = true;
+                    header.channels_changed = true;
+                }
+                if vgui_button(ui, "R", false, pal)
+                    .on_hover_text("Reset this channel's parameters to defaults")
+                    .clicked()
+                {
+                    header.reset_clicked = true;
+                }
+                if let Some(ref mut solo_ch) = solo {
+                    let is_solo = **solo_ch == channel;
+                    if vgui_button(ui, "Solo", is_solo, pal)
+                        .on_hover_text(
+                            "Solo this channel in 3D & 2D viewports (click again for Final)",
+                        )
+                        .clicked()
+                    {
+                        **solo_ch = if is_solo { ChannelId::Final } else { channel };
+                        header.solo_changed = true;
+                    }
                 }
             });
         });
@@ -104,6 +151,7 @@ fn render_channel_section(
         });
     });
     ui.add_space(4.0);
+    header
 }
 
 /// Renders the expanded 7-channel PBR generator inspector tab with per-channel enable toggles,
@@ -116,7 +164,22 @@ pub fn render_pbr_gen_tab(
     mask: &mut ChannelMask,
     pal: &ThemePalette,
 ) -> PbrPanelOutcome {
+    render_pbr_gen_tab_ex(ui, params, options, mask, None, pal)
+}
+
+/// Extended version of `render_pbr_gen_tab` that also exposes per-channel `[Solo]` buttons
+/// bound to `solo` and per-channel `[R]` reset buttons + right-click slider resets.
+pub fn render_pbr_gen_tab_ex(
+    ui: &mut egui::Ui,
+    params: &mut ChannelParams,
+    options: &mut PbrGeneratorOptions,
+    mask: &mut ChannelMask,
+    mut solo: Option<&mut ChannelId>,
+    pal: &ThemePalette,
+) -> PbrPanelOutcome {
     let mut outcome = PbrPanelOutcome::default();
+    let d_params = ChannelParams::default();
+    let d_opts = PbrGeneratorOptions::default();
 
     // Quick Channel Mask Bar + Seamless & Reset
     vgui_panel_frame(pal, true).show(ui, |ui| {
@@ -155,17 +218,19 @@ pub fn render_pbr_gen_tab(
     ui.add_space(4.0);
 
     // 1. Diffuse / Albedo
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_diffuse",
         "DIFFUSE [RGB8]",
+        ChannelId::Diffuse,
         &mut mask.diffuse,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut options.diffuse_deshadow,
+                d_opts.diffuse_deshadow,
                 0.0..=1.0,
                 "De-Shadow",
                 &mut outcome.options_changed,
@@ -174,6 +239,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.diffuse_ao_bake,
+                d_opts.diffuse_ao_bake,
                 0.0..=1.0,
                 "AO Bake",
                 &mut outcome.options_changed,
@@ -182,6 +248,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.diffuse_saturation,
+                d_opts.diffuse_saturation,
                 0.0..=2.0,
                 "Saturation",
                 &mut outcome.options_changed,
@@ -190,6 +257,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.diffuse_brightness,
+                d_opts.diffuse_brightness,
                 0.0..=2.0,
                 "Brightness",
                 &mut outcome.options_changed,
@@ -198,6 +266,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.diffuse_blur_radius,
+                d_opts.diffuse_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -206,6 +275,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.diffuse_sharpen,
+                d_opts.diffuse_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -213,19 +283,32 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        options.diffuse_deshadow = d_opts.diffuse_deshadow;
+        options.diffuse_ao_bake = d_opts.diffuse_ao_bake;
+        options.diffuse_saturation = d_opts.diffuse_saturation;
+        options.diffuse_brightness = d_opts.diffuse_brightness;
+        options.diffuse_blur_radius = d_opts.diffuse_blur_radius;
+        options.diffuse_sharpen = d_opts.diffuse_sharpen;
+        outcome.options_changed = true;
+    }
 
     // 2. Height
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_height",
         "HEIGHT [R16]",
+        ChannelId::Height,
         &mut mask.height,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.height_contrast,
+                d_params.height_contrast,
                 0.2..=2.5,
                 "Contrast",
                 &mut outcome.params_changed,
@@ -234,6 +317,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut params.height_detail,
+                d_params.height_detail,
                 0.0..=1.5,
                 "Detail Mix",
                 &mut outcome.params_changed,
@@ -245,6 +329,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.height_black_level,
+                d_opts.height_black_level,
                 0.0..=0.95,
                 "Black Level",
                 &mut outcome.options_changed,
@@ -253,6 +338,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.height_white_level,
+                d_opts.height_white_level,
                 0.05..=1.0,
                 "White Level",
                 &mut outcome.options_changed,
@@ -261,6 +347,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.height_blur_radius,
+                d_opts.height_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -269,6 +356,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.height_sharpen,
+                d_opts.height_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -277,6 +365,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.height_highpass_mix,
+                d_opts.height_highpass_mix,
                 0.0..=1.0,
                 "Highpass Mix",
                 &mut outcome.options_changed,
@@ -284,19 +373,35 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.height_contrast = d_params.height_contrast;
+        params.height_detail = d_params.height_detail;
+        params.height_invert = d_params.height_invert;
+        options.height_black_level = d_opts.height_black_level;
+        options.height_white_level = d_opts.height_white_level;
+        options.height_blur_radius = d_opts.height_blur_radius;
+        options.height_sharpen = d_opts.height_sharpen;
+        options.height_highpass_mix = d_opts.height_highpass_mix;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     // 3. Normal
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_normal",
         "NORMAL [RGB8]",
+        ChannelId::Normal,
         &mut mask.normal,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.normal_strength,
+                d_params.normal_strength,
                 0.0..=6.0,
                 "Strength",
                 &mut outcome.params_changed,
@@ -331,6 +436,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.normal_detail_strength,
+                d_opts.normal_detail_strength,
                 0.0..=4.0,
                 "Detail Strength",
                 &mut outcome.options_changed,
@@ -339,6 +445,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.normal_detail_radius,
+                d_opts.normal_detail_radius,
                 1..=4,
                 "Detail Radius",
                 &mut outcome.options_changed,
@@ -347,6 +454,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.normal_blur_radius,
+                d_opts.normal_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -355,6 +463,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.normal_sharpen,
+                d_opts.normal_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -362,19 +471,35 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.normal_strength = d_params.normal_strength;
+        params.normal_kernel = d_params.normal_kernel;
+        params.normal_flip_y = d_params.normal_flip_y;
+        options.normal_kernel_override = d_opts.normal_kernel_override;
+        options.normal_detail_strength = d_opts.normal_detail_strength;
+        options.normal_detail_radius = d_opts.normal_detail_radius;
+        options.normal_blur_radius = d_opts.normal_blur_radius;
+        options.normal_sharpen = d_opts.normal_sharpen;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     // 4. Roughness
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_roughness",
         "ROUGHNESS [ORM.G]",
+        ChannelId::Roughness,
         &mut mask.roughness,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.roughness_base,
+                d_params.roughness_base,
                 0.04..=1.0,
                 "Base Level",
                 &mut outcome.params_changed,
@@ -383,6 +508,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut params.roughness_contrast,
+                d_params.roughness_contrast,
                 0.2..=2.5,
                 "Contrast",
                 &mut outcome.params_changed,
@@ -394,6 +520,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.roughness_slope_influence,
+                d_opts.roughness_slope_influence,
                 0.0..=2.0,
                 "Slope Influence",
                 &mut outcome.options_changed,
@@ -402,6 +529,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.roughness_cavity_influence,
+                d_opts.roughness_cavity_influence,
                 0.0..=2.0,
                 "Cavity Influence",
                 &mut outcome.options_changed,
@@ -410,6 +538,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.roughness_min,
+                d_opts.roughness_min,
                 0.04..=0.95,
                 "Min Roughness",
                 &mut outcome.options_changed,
@@ -418,6 +547,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.roughness_max,
+                d_opts.roughness_max,
                 0.05..=1.0,
                 "Max Roughness",
                 &mut outcome.options_changed,
@@ -426,6 +556,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.roughness_blur_radius,
+                d_opts.roughness_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -434,6 +565,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.roughness_sharpen,
+                d_opts.roughness_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -441,19 +573,36 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.roughness_base = d_params.roughness_base;
+        params.roughness_contrast = d_params.roughness_contrast;
+        params.roughness_invert = d_params.roughness_invert;
+        options.roughness_slope_influence = d_opts.roughness_slope_influence;
+        options.roughness_cavity_influence = d_opts.roughness_cavity_influence;
+        options.roughness_min = d_opts.roughness_min;
+        options.roughness_max = d_opts.roughness_max;
+        options.roughness_blur_radius = d_opts.roughness_blur_radius;
+        options.roughness_sharpen = d_opts.roughness_sharpen;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     // 5. Metallic
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_metallic",
         "METALLIC [ORM.B]",
+        ChannelId::Metallic,
         &mut mask.metallic,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.metallic_threshold,
+                d_params.metallic_threshold,
                 0.0..=1.0,
                 "Threshold",
                 &mut outcome.params_changed,
@@ -462,6 +611,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut params.metallic_fuzz,
+                d_params.metallic_fuzz,
                 0.01..=0.5,
                 "Fuzziness",
                 &mut outcome.params_changed,
@@ -473,6 +623,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.metallic_sat_weight,
+                d_opts.metallic_sat_weight,
                 0.0..=1.0,
                 "Saturation Weight",
                 &mut outcome.options_changed,
@@ -481,6 +632,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.metallic_scale,
+                d_opts.metallic_scale,
                 0.0..=2.0,
                 "Metallic Scale",
                 &mut outcome.options_changed,
@@ -489,6 +641,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.metallic_blur_radius,
+                d_opts.metallic_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -497,6 +650,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.metallic_sharpen,
+                d_opts.metallic_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -504,19 +658,34 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.metallic_threshold = d_params.metallic_threshold;
+        params.metallic_fuzz = d_params.metallic_fuzz;
+        options.metallic_invert = d_opts.metallic_invert;
+        options.metallic_sat_weight = d_opts.metallic_sat_weight;
+        options.metallic_scale = d_opts.metallic_scale;
+        options.metallic_blur_radius = d_opts.metallic_blur_radius;
+        options.metallic_sharpen = d_opts.metallic_sharpen;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     // 6. Ambient Occlusion
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_ao",
         "AO [ORM.R]",
+        ChannelId::Ao,
         &mut mask.ao,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.ao_intensity,
+                d_params.ao_intensity,
                 0.0..=2.5,
                 "Intensity",
                 &mut outcome.params_changed,
@@ -525,6 +694,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut params.ao_bias,
+                d_params.ao_bias,
                 0.0..=1.0,
                 "Bias",
                 &mut outcome.params_changed,
@@ -533,6 +703,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.ao_radius,
+                d_opts.ao_radius,
                 1..=8,
                 "Horizon Radius",
                 &mut outcome.options_changed,
@@ -541,6 +712,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.ao_power,
+                d_opts.ao_power,
                 0.25..=4.0,
                 "AO Power",
                 &mut outcome.options_changed,
@@ -549,6 +721,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.ao_blur_radius,
+                d_opts.ao_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -557,6 +730,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.ao_sharpen,
+                d_opts.ao_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -564,19 +738,33 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.ao_intensity = d_params.ao_intensity;
+        params.ao_bias = d_params.ao_bias;
+        options.ao_radius = d_opts.ao_radius;
+        options.ao_power = d_opts.ao_power;
+        options.ao_blur_radius = d_opts.ao_blur_radius;
+        options.ao_sharpen = d_opts.ao_sharpen;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     // 7. Emission
-    render_channel_section(
+    let sec = render_channel_section(
         ui,
         "pbr_sec_emission",
         "EMISSION [RGB8]",
+        ChannelId::Emission,
         &mut mask.emission,
-        &mut outcome.channels_changed,
+        &mut solo,
         pal,
         |ui| {
             slider_f32(
                 ui,
                 &mut params.emission_threshold,
+                d_params.emission_threshold,
                 0.1..=1.0,
                 "Threshold",
                 &mut outcome.params_changed,
@@ -585,6 +773,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut params.emission_strength,
+                d_params.emission_strength,
                 0.0..=3.0,
                 "Strength",
                 &mut outcome.params_changed,
@@ -611,6 +800,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.emission_tint[0],
+                d_opts.emission_tint[0],
                 0.0..=4.0,
                 "Tint R",
                 &mut outcome.options_changed,
@@ -619,6 +809,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.emission_tint[1],
+                d_opts.emission_tint[1],
                 0.0..=4.0,
                 "Tint G",
                 &mut outcome.options_changed,
@@ -627,6 +818,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.emission_tint[2],
+                d_opts.emission_tint[2],
                 0.0..=4.0,
                 "Tint B",
                 &mut outcome.options_changed,
@@ -635,6 +827,7 @@ pub fn render_pbr_gen_tab(
             slider_u32(
                 ui,
                 &mut options.emission_blur_radius,
+                d_opts.emission_blur_radius,
                 0..=16,
                 "Blur Radius",
                 &mut outcome.options_changed,
@@ -643,6 +836,7 @@ pub fn render_pbr_gen_tab(
             slider_f32(
                 ui,
                 &mut options.emission_sharpen,
+                d_opts.emission_sharpen,
                 0.0..=3.0,
                 "Sharpen",
                 &mut outcome.options_changed,
@@ -650,6 +844,19 @@ pub fn render_pbr_gen_tab(
             );
         },
     );
+    outcome.channels_changed |= sec.channels_changed;
+    outcome.solo_changed |= sec.solo_changed;
+    if sec.reset_clicked {
+        params.emission_threshold = d_params.emission_threshold;
+        params.emission_strength = d_params.emission_strength;
+        options.emission_invert = d_opts.emission_invert;
+        options.emission_preserve_hue = d_opts.emission_preserve_hue;
+        options.emission_tint = d_opts.emission_tint;
+        options.emission_blur_radius = d_opts.emission_blur_radius;
+        options.emission_sharpen = d_opts.emission_sharpen;
+        outcome.params_changed = true;
+        outcome.options_changed = true;
+    }
 
     if outcome.params_changed {
         params.sanitize_finite();
@@ -659,4 +866,121 @@ pub fn render_pbr_gen_tab(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_first_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        for cs in shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.text() == needle {
+                    return Some(t.pos + t.galley.rect.center().to_vec2());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn pbr_gen_ex_supports_solo_toggle_and_channel_reset() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::for_theme(crate::types::ThemeId::VguiClassic);
+        let mut params = ChannelParams::default();
+        let mut options = PbrGeneratorOptions::default();
+        options.normal_blur_radius = 4;
+        options.normal_sharpen = 1.5;
+        let mut mask = ChannelMask::all();
+        let mut solo = ChannelId::Final;
+
+        let mut raw0 = egui::RawInput::default();
+        raw0.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(360.0, 1400.0),
+        ));
+        let out0 = ctx.run(raw0, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let _ = render_pbr_gen_tab_ex(
+                        ui,
+                        &mut params,
+                        &mut options,
+                        &mut mask,
+                        Some(&mut solo),
+                        &pal,
+                    );
+                });
+            });
+        });
+
+        let solo_pos = find_first_text_center(&out0.shapes, "Solo").expect("Solo button");
+        let reset_pos = find_first_text_center(&out0.shapes, "R").expect("Reset button");
+
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(360.0, 1400.0),
+            ));
+            raw.events.push(egui::Event::PointerMoved(solo_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: solo_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let o = render_pbr_gen_tab_ex(
+                            ui,
+                            &mut params,
+                            &mut options,
+                            &mut mask,
+                            Some(&mut solo),
+                            &pal,
+                        );
+                        if !pressed {
+                            assert!(o.solo_changed);
+                        }
+                    });
+                });
+            });
+        }
+        assert_eq!(solo, ChannelId::Diffuse);
+
+        // Reset DIFFUSE options (while NORMAL blur remains untouched)
+        options.diffuse_brightness = 1.75;
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(360.0, 1400.0),
+            ));
+            raw.events.push(egui::Event::PointerMoved(reset_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: reset_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let _ = render_pbr_gen_tab_ex(
+                            ui,
+                            &mut params,
+                            &mut options,
+                            &mut mask,
+                            Some(&mut solo),
+                            &pal,
+                        );
+                    });
+                });
+            });
+        }
+        assert!((options.diffuse_brightness - 1.0).abs() < 1e-6);
+        assert_eq!(options.normal_blur_radius, 4);
+    }
 }
