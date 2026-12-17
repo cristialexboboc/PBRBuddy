@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::sanitize_f32;
 use crate::types::{
-    ControlBindings, ExportFormat, LightPreset, ProjectionMode, ResizeFilter, TabletSettings,
-    ThemeId, UiScaleMode, WorkspaceLayoutMode,
+    default_inspector_dock_mode, ControlBindings, ExportFormat, LightPreset, PanelDockMode,
+    ProjectionMode, ResizeFilter, TabletSettings, ThemeId, UiScaleMode, WorkspaceLayoutMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -68,6 +68,10 @@ pub struct GeneralPreferences {
     pub left_dock_width: f32,
     pub right_dock_width: f32,
     pub layout_mode: WorkspaceLayoutMode,
+    #[serde(default)]
+    pub tools_panel_dock: PanelDockMode,
+    #[serde(default = "default_inspector_dock_mode")]
+    pub inspector_panel_dock: PanelDockMode,
     pub recent_projects: Vec<PathBuf>,
     pub autosave_interval_secs: u32,
     pub proxy_preview_threshold: u32,
@@ -84,6 +88,8 @@ impl Default for GeneralPreferences {
             left_dock_width: 220.0,
             right_dock_width: 336.0,
             layout_mode: WorkspaceLayoutMode::SplitHorizontal,
+            tools_panel_dock: PanelDockMode::DockLeft,
+            inspector_panel_dock: PanelDockMode::DockRight,
             recent_projects: Vec::new(),
             autosave_interval_secs: 120,
             proxy_preview_threshold: 1024,

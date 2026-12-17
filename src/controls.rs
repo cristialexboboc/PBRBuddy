@@ -99,6 +99,14 @@ impl ControlBindings {
         *self = Self::default();
     }
 
+    /// Fills any missing `ControlAction` entries with factory default bindings.
+    pub fn fill_missing_defaults(&mut self) {
+        let defaults = Self::default();
+        for (act, kb) in defaults.bindings {
+            self.bindings.entry(act).or_insert(kb);
+        }
+    }
+
     /// Saves the bindings as pretty JSON atomically to `path`, creating parent directories
     /// if needed and cleaning up any temporary file on failure.
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
@@ -148,10 +156,7 @@ impl ControlBindings {
             .map_err(|e| format!("Failed to read controls '{}': {e}", path.display()))?;
         let mut loaded: Self = serde_json::from_str(&text)
             .map_err(|e| format!("Failed to parse controls '{}': {e}", path.display()))?;
-        let defaults = Self::default();
-        for (act, kb) in defaults.bindings {
-            loaded.bindings.entry(act).or_insert(kb);
-        }
+        loaded.fill_missing_defaults();
         Ok(loaded)
     }
 }

@@ -9,13 +9,15 @@ use crate::export::{
     export_texture_set_with_options, resolve_godot_export_prefix, sanitize_asset_name,
     ExportReport, ImageExportFormat,
 };
+use crate::export_templates::builtin_channel_pack_templates;
+use crate::presets::{builtin_material_presets, MaterialPreset};
 use crate::project::{save_project, PbrProject};
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{
-    ChannelMask, ChannelParams, DialogPurpose, DialogRequest, DialogResult, ExportOptions,
-    ExportPresetKind, ExportTargetKind, GodotCullMode, GodotDiffuseMode, GodotMaterialSettings,
-    GodotShadingMode, GodotSpecularMode, GodotTextureFilter, GodotTransparency, MeshData, PbrMaps,
-    ResizeFilter,
+    ChannelMask, ChannelPackSource, ChannelPackTemplate, ChannelParams, ChannelSlotSpec,
+    DialogPurpose, DialogRequest, DialogResult, ExportOptions, ExportPresetKind, ExportTargetKind,
+    GodotCullMode, GodotDiffuseMode, GodotMaterialSettings, GodotShadingMode, GodotSpecularMode,
+    GodotTextureFilter, GodotTransparency, MeshData, PbrMaps, ResizeFilter,
 };
 
 /// Non-blocking STA file/folder dialog runner.
@@ -27,6 +29,8 @@ use crate::types::{
 pub struct DialogRunner {
     rx: Option<Receiver<DialogResult>>,
     busy: bool,
+    pub dry_run: bool,
+    pub recorded_requests: Vec<DialogRequest>,
 }
 
 impl DialogRunner {
@@ -34,11 +38,26 @@ impl DialogRunner {
         Self::default()
     }
 
+    pub fn new_dry_run() -> Self {
+        Self {
+            dry_run: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn take_recorded_requests(&mut self) -> Vec<DialogRequest> {
+        std::mem::take(&mut self.recorded_requests)
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy
     }
 
     pub fn spawn(&mut self, req: DialogRequest, ctx: Option<&egui::Context>) {
+        if self.dry_run {
+            self.recorded_requests.push(req);
+            return;
+        }
         if self.busy {
             return;
         }
@@ -444,7 +463,7 @@ pub struct ExportBanner {
     pub details: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ExportUiState {
     pub export_dir: String,
     pub pending_export: Option<ExportTargetKind>,
@@ -452,6 +471,51 @@ pub struct ExportUiState {
     pub last_report: Option<ExportReport>,
     pub show_suffix_editor: bool,
     pub show_godot_settings: bool,
+    pub last_export_target: Option<ExportTargetKind>,
+    pub pack_template_mode: usize,
+    pub custom_pack_template: ChannelPackTemplate,
+    pub batch_input_dir: Option<PathBuf>,
+    pub batch_output_dir: Option<PathBuf>,
+    pub batch_preset_idx: usize,
+    pub batch_apply_retro_filters: bool,
+    pub batch_export_godot_tres: bool,
+    pub batch_last_report: Option<String>,
+}
+
+impl Default for ExportUiState {
+    fn default() -> Self {
+        let slot = |source: ChannelPackSource| ChannelSlotSpec {
+            source,
+            invert: false,
+        };
+        Self {
+            export_dir: String::new(),
+            pending_export: None,
+            banner: None,
+            last_report: None,
+            show_suffix_editor: false,
+            show_godot_settings: false,
+            last_export_target: None,
+            pack_template_mode: 0,
+            custom_pack_template: ChannelPackTemplate {
+                name: "Custom".to_string(),
+                suffix: "_packed".to_string(),
+                slots: [
+                    slot(ChannelPackSource::Ao),
+                    slot(ChannelPackSource::Roughness),
+                    slot(ChannelPackSource::Metallic),
+                    slot(ChannelPackSource::One),
+                ],
+                use_alpha: false,
+            },
+            batch_input_dir: None,
+            batch_output_dir: None,
+            batch_preset_idx: 0,
+            batch_apply_retro_filters: true,
+            batch_export_godot_tres: true,
+            batch_last_report: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -461,6 +525,10 @@ pub struct ExportUiOutcome {
     pub options_changed: bool,
     pub export_report: Option<ExportReport>,
     pub error: Option<String>,
+    pub quick_re_export_requested: bool,
+    pub batch_convert_requested: bool,
+    pub pack_template_changed: bool,
+    pub dialog_request: Option<DialogRequest>,
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -542,6 +610,26 @@ impl ExportUiState {
 
     pub fn set_export_dir(&mut self, dir: &Path) {
         self.export_dir = dir.to_string_lossy().into_owned();
+    }
+
+    pub fn active_pack_template(&self) -> Option<ChannelPackTemplate> {
+        match self.pack_template_mode {
+            0 => None,
+            1..=4 => builtin_channel_pack_templates()
+                .get(self.pack_template_mode - 1)
+                .cloned(),
+            _ => Some(self.custom_pack_template.clone()),
+        }
+    }
+
+    pub fn sync_pack_template(&self, options: &mut ExportOptions) -> bool {
+        let desired = self.active_pack_template();
+        if options.pack_template != desired {
+            options.pack_template = desired;
+            true
+        } else {
+            false
+        }
     }
 
     fn record_success(&mut self, heading: String, report: ExportReport) -> ExportReport {
@@ -728,7 +816,10 @@ impl ExportUiState {
         };
 
         match res {
-            Ok((heading, report)) => Ok(self.record_success(heading, report)),
+            Ok((heading, report)) => {
+                self.last_export_target = Some(kind);
+                Ok(self.record_success(heading, report))
+            }
             Err(err) => {
                 self.record_error(&err);
                 Err(err)
@@ -939,6 +1030,16 @@ impl ExportUiState {
                     outcome.error = Some(msg);
                 }
             },
+            DialogPurpose::BatchConvertInput => {
+                if let Ok(Some(dir)) = res.outcome {
+                    self.batch_input_dir = Some(dir);
+                }
+            }
+            DialogPurpose::BatchConvertOutput => {
+                if let Ok(Some(dir)) = res.outcome {
+                    self.batch_output_dir = Some(dir);
+                }
+            }
             _ => {}
         }
         outcome
@@ -959,6 +1060,47 @@ fn merge_outcomes(dst: &mut ExportUiOutcome, src: ExportUiOutcome) {
     if src.error.is_some() {
         dst.error = src.error;
     }
+    dst.quick_re_export_requested |= src.quick_re_export_requested;
+    dst.batch_convert_requested |= src.batch_convert_requested;
+    dst.pack_template_changed |= src.pack_template_changed;
+    if src.dialog_request.is_some() {
+        dst.dialog_request = src.dialog_request;
+    }
+}
+
+fn channel_pack_source_label(src: ChannelPackSource) -> &'static str {
+    match src {
+        ChannelPackSource::One => "1.0 (White)",
+        ChannelPackSource::Zero => "0.0 (Black)",
+        ChannelPackSource::Ao => "AO",
+        ChannelPackSource::Roughness => "Roughness",
+        ChannelPackSource::Smoothness => "Smoothness (1-R)",
+        ChannelPackSource::Metallic => "Metallic",
+        ChannelPackSource::Height => "Height",
+        ChannelPackSource::DiffuseAlpha => "Diffuse Alpha",
+    }
+}
+
+const ALL_PACK_SOURCES: [ChannelPackSource; 8] = [
+    ChannelPackSource::One,
+    ChannelPackSource::Zero,
+    ChannelPackSource::Ao,
+    ChannelPackSource::Roughness,
+    ChannelPackSource::Smoothness,
+    ChannelPackSource::Metallic,
+    ChannelPackSource::Height,
+    ChannelPackSource::DiffuseAlpha,
+];
+
+fn pack_template_mode_label(mode: usize, templates: &[ChannelPackTemplate]) -> String {
+    match mode {
+        0 => "Default ORM".to_string(),
+        1..=4 => templates
+            .get(mode - 1)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Custom".to_string()),
+        _ => "Custom".to_string(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,6 +1118,44 @@ pub fn render_export_tab(
     params: &ChannelParams,
     meshes: &[MeshData],
     project_snapshot: Option<&PbrProject>,
+    pal: &ThemePalette,
+) -> ExportUiOutcome {
+    let presets = builtin_material_presets();
+    render_export_tab_ex(
+        ui,
+        state,
+        runner,
+        asset_name,
+        godot_res_prefix,
+        export_format,
+        nearest_filter,
+        options,
+        mask,
+        maps,
+        params,
+        meshes,
+        project_snapshot,
+        &presets,
+        pal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_export_tab_ex(
+    ui: &mut egui::Ui,
+    state: &mut ExportUiState,
+    runner: &mut DialogRunner,
+    asset_name: &mut String,
+    godot_res_prefix: &mut String,
+    export_format: &mut ImageExportFormat,
+    nearest_filter: bool,
+    options: &mut ExportOptions,
+    mask: &ChannelMask,
+    maps: &PbrMaps,
+    params: &ChannelParams,
+    meshes: &[MeshData],
+    project_snapshot: Option<&PbrProject>,
+    presets: &[MaterialPreset],
     pal: &ThemePalette,
 ) -> ExportUiOutcome {
     let mut outcome = ExportUiOutcome::default();
@@ -1460,18 +1640,17 @@ pub fn render_export_tab(
             ui.add_enabled_ui(!busy, |ui| {
                 if vgui_button(ui, "Browse...", false, pal).clicked() {
                     state.pending_export = None;
-                    runner.spawn(
-                        DialogRequest {
-                            purpose: DialogPurpose::ExportFolder(ExportTargetKind::TextureSet),
-                            title: "Select Export Folder".to_string(),
-                            default_dir: state.export_dir_path(),
-                            default_name: None,
-                            filters: Vec::new(),
-                            pick_folder: true,
-                            save_dialog: false,
-                        },
-                        Some(ui.ctx()),
-                    );
+                    let req = DialogRequest {
+                        purpose: DialogPurpose::ExportFolder(ExportTargetKind::TextureSet),
+                        title: "Select Export Folder".to_string(),
+                        default_dir: state.export_dir_path(),
+                        default_name: None,
+                        filters: Vec::new(),
+                        pick_folder: true,
+                        save_dialog: false,
+                    };
+                    outcome.dialog_request = Some(req.clone());
+                    runner.spawn(req, Some(ui.ctx()));
                 }
             });
 
@@ -1534,20 +1713,230 @@ pub fn render_export_tab(
                     }
                 }
 
+                if vgui_button(ui, "Quick Re-Export (Ctrl+Shift+E)", false, pal)
+                    .on_hover_text("Re-export immediately to the remembered project export folder")
+                    .clicked()
+                {
+                    outcome.quick_re_export_requested = true;
+                }
+
                 if vgui_button(ui, "Export .glb As...", false, pal).clicked() {
                     let safe = sanitize_asset_name(asset_name);
-                    runner.spawn(
-                        DialogRequest {
-                            purpose: DialogPurpose::ExportGlbSaveAs,
-                            title: "Export GLB As".to_string(),
-                            default_dir: state.export_dir_path(),
-                            default_name: Some(format!("{safe}.glb")),
-                            filters: vec![("glTF Binary".to_string(), vec!["glb".to_string()])],
-                            pick_folder: false,
-                            save_dialog: true,
-                        },
-                        Some(ui.ctx()),
-                    );
+                    let req = DialogRequest {
+                        purpose: DialogPurpose::ExportGlbSaveAs,
+                        title: "Export GLB As".to_string(),
+                        default_dir: state.export_dir_path(),
+                        default_name: Some(format!("{safe}.glb")),
+                        filters: vec![("glTF Binary".to_string(), vec!["glb".to_string()])],
+                        pick_folder: false,
+                        save_dialog: true,
+                    };
+                    outcome.dialog_request = Some(req.clone());
+                    runner.spawn(req, Some(ui.ctx()));
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Channel Packing Template collapsible section
+        let builtin_templates = builtin_channel_pack_templates();
+        vgui_panel_frame(pal, false).show(ui, |ui| {
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Channel Packing Template")
+                    .strong()
+                    .color(pal.accent),
+            )
+            .id_salt("export_pack_template_header")
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut tpl_changed = false;
+                let selected_txt = pack_template_mode_label(state.pack_template_mode, &builtin_templates);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Template:");
+                    egui::ComboBox::from_id_salt("export_pack_template_combo")
+                        .selected_text(selected_txt)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(state.pack_template_mode == 0, "Default ORM")
+                                .clicked()
+                            {
+                                state.pack_template_mode = 0;
+                                tpl_changed = true;
+                            }
+                            for (idx, tpl) in builtin_templates.iter().enumerate() {
+                                let mode = idx + 1;
+                                if ui
+                                    .selectable_label(state.pack_template_mode == mode, &tpl.name)
+                                    .clicked()
+                                {
+                                    state.pack_template_mode = mode;
+                                    tpl_changed = true;
+                                }
+                            }
+                            if ui
+                                .selectable_label(state.pack_template_mode == 5, "Custom")
+                                .clicked()
+                            {
+                                state.pack_template_mode = 5;
+                                tpl_changed = true;
+                            }
+                        });
+                });
+
+                if state.pack_template_mode == 5 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Suffix:");
+                        tpl_changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut state.custom_pack_template.suffix)
+                                    .desired_width(110.0),
+                            )
+                            .changed();
+                        tpl_changed |= ui
+                            .checkbox(&mut state.custom_pack_template.use_alpha, "Use Alpha (A)")
+                            .changed();
+                    });
+
+                    for (slot_idx, slot_lbl) in [(0, "R"), (1, "G"), (2, "B"), (3, "A")] {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("{slot_lbl}:"));
+                            let slot = &mut state.custom_pack_template.slots[slot_idx];
+                            egui::ComboBox::from_id_salt(("custom_pack_slot", slot_idx))
+                                .selected_text(channel_pack_source_label(slot.source))
+                                .show_ui(ui, |ui| {
+                                    for src in ALL_PACK_SOURCES {
+                                        if ui
+                                            .selectable_label(
+                                                slot.source == src,
+                                                channel_pack_source_label(src),
+                                            )
+                                            .clicked()
+                                        {
+                                            slot.source = src;
+                                            tpl_changed = true;
+                                        }
+                                    }
+                                });
+                            tpl_changed |= ui.checkbox(&mut slot.invert, "Invert").changed();
+                        });
+                    }
+                }
+
+                if tpl_changed {
+                    state.sync_pack_template(options);
+                    outcome.pack_template_changed = true;
+                    outcome.options_changed = true;
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Batch Folder Convert collapsible section
+        vgui_panel_frame(pal, false).show(ui, |ui| {
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Batch Folder Convert")
+                    .strong()
+                    .color(pal.accent),
+            )
+            .id_salt("export_batch_convert_header")
+            .default_open(true)
+            .show(ui, |ui| {
+                if presets.is_empty() {
+                    state.batch_preset_idx = 0;
+                } else if state.batch_preset_idx >= presets.len() {
+                    state.batch_preset_idx = 0;
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Input Folder:");
+                    let in_txt = state
+                        .batch_input_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<not set>".to_string());
+                    ui.label(egui::RichText::new(in_txt).small().color(pal.text_muted));
+                    ui.push_id("batch_input_browse", |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if vgui_button(ui, "Browse...", false, pal).clicked() {
+                                let req = DialogRequest {
+                                    purpose: DialogPurpose::BatchConvertInput,
+                                    title: "Select Batch Input Folder".to_string(),
+                                    default_dir: state.batch_input_dir.clone(),
+                                    default_name: None,
+                                    filters: Vec::new(),
+                                    pick_folder: true,
+                                    save_dialog: false,
+                                };
+                                outcome.dialog_request = Some(req.clone());
+                                runner.spawn(req, Some(ui.ctx()));
+                            }
+                        });
+                    });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Output Folder:");
+                    let out_txt = state
+                        .batch_output_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<not set>".to_string());
+                    ui.label(egui::RichText::new(out_txt).small().color(pal.text_muted));
+                    ui.push_id("batch_output_browse", |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if vgui_button(ui, "Browse...", false, pal).clicked() {
+                                let req = DialogRequest {
+                                    purpose: DialogPurpose::BatchConvertOutput,
+                                    title: "Select Batch Output Folder".to_string(),
+                                    default_dir: state.batch_output_dir.clone(),
+                                    default_name: None,
+                                    filters: Vec::new(),
+                                    pick_folder: true,
+                                    save_dialog: false,
+                                };
+                                outcome.dialog_request = Some(req.clone());
+                                runner.spawn(req, Some(ui.ctx()));
+                            }
+                        });
+                    });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Batch Preset:");
+                    let preset_name = presets
+                        .get(state.batch_preset_idx)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("None");
+                    egui::ComboBox::from_id_salt("export_batch_preset_combo")
+                        .selected_text(preset_name)
+                        .show_ui(ui, |ui| {
+                            for (idx, preset) in presets.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut state.batch_preset_idx,
+                                    idx,
+                                    &preset.name,
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut state.batch_apply_retro_filters, "Apply Retro Filters");
+                    ui.checkbox(&mut state.batch_export_godot_tres, "Export Godot .tres");
+                });
+
+                let can_run_batch =
+                    state.batch_input_dir.is_some() && state.batch_output_dir.is_some() && !busy;
+                ui.add_enabled_ui(can_run_batch, |ui| {
+                    if vgui_button(ui, "Run Batch Convert", can_run_batch, pal).clicked() {
+                        outcome.batch_convert_requested = true;
+                    }
+                });
+
+                if let Some(ref rep) = state.batch_last_report {
+                    ui.label(egui::RichText::new(rep).small().color(pal.ok));
                 }
             });
         });

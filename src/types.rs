@@ -127,6 +127,93 @@ pub mod opt_base64_bytes {
     }
 }
 
+pub const MAX_COLOR_MASK_RULES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ColorMatchSpace {
+    #[default]
+    HsvRange,
+    RgbDistance,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorMaskRule {
+    pub name: String,
+    pub enabled: bool,
+    pub match_space: ColorMatchSpace,
+    pub target_rgb: [u8; 3],
+    /// Degrees [0.0..=180.0] in HsvRange mode, or normalized Euclidean RGB radius [0.0..=1.0] in RgbDistance mode.
+    pub tolerance: f32,
+    /// Soft falloff band [0.0..=1.0] outside core tolerance.
+    pub feather: f32,
+    /// Minimum HSV saturation [0.0..=1.0] (ignored in RgbDistance mode).
+    pub min_saturation: f32,
+    /// Minimum HSV value [0.0..=1.0] (ignored in RgbDistance mode).
+    pub min_value: f32,
+    pub metallic_override: Option<f32>,
+    pub roughness_override: Option<f32>,
+    pub height_override: Option<f32>,
+    pub emission_override: Option<[f32; 3]>,
+    /// Override blend weight [0.0..=1.0].
+    pub strength: f32,
+}
+
+impl Default for ColorMaskRule {
+    fn default() -> Self {
+        Self {
+            name: "Color Rule".to_string(),
+            enabled: true,
+            match_space: ColorMatchSpace::HsvRange,
+            target_rgb: [212, 175, 55],
+            tolerance: 24.0,
+            feather: 0.25,
+            min_saturation: 0.15,
+            min_value: 0.10,
+            metallic_override: None,
+            roughness_override: None,
+            height_override: None,
+            emission_override: None,
+            strength: 1.0,
+        }
+    }
+}
+
+impl ColorMaskRule {
+    pub fn sanitize_finite(&mut self) {
+        let d = Self::default();
+        let max_tol = match self.match_space {
+            ColorMatchSpace::HsvRange => 180.0,
+            ColorMatchSpace::RgbDistance => 1.0,
+        };
+        let def_tol = match self.match_space {
+            ColorMatchSpace::HsvRange => d.tolerance,
+            ColorMatchSpace::RgbDistance => 0.2,
+        };
+        self.tolerance = sanitize_f32(self.tolerance, def_tol, 0.0, max_tol);
+        self.feather = sanitize_f32(self.feather, d.feather, 0.0, 1.0);
+        self.min_saturation = sanitize_f32(self.min_saturation, d.min_saturation, 0.0, 1.0);
+        self.min_value = sanitize_f32(self.min_value, d.min_value, 0.0, 1.0);
+        self.strength = sanitize_f32(self.strength, d.strength, 0.0, 1.0);
+        self.metallic_override = self
+            .metallic_override
+            .map(|v| sanitize_f32(v, 0.0, 0.0, 1.0));
+        self.roughness_override = self
+            .roughness_override
+            .map(|v| sanitize_f32(v, 0.5, 0.04, 1.0));
+        self.height_override = self
+            .height_override
+            .map(|v| sanitize_f32(v, 0.5, 0.0, 1.0));
+        self.emission_override = self.emission_override.map(|rgb| {
+            [
+                sanitize_f32(rgb[0], 0.0, 0.0, 10.0),
+                sanitize_f32(rgb[1], 0.0, 0.0, 10.0),
+                sanitize_f32(rgb[2], 0.0, 0.0, 10.0),
+            ]
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ChannelId {
     #[default]
@@ -479,6 +566,29 @@ pub enum BrushTool {
     Ellipse,
     Smudge,
     Gradient,
+    SelectRect,
+    CloneStamp,
+}
+
+impl BrushTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            BrushTool::PixelHard => "Pixel",
+            BrushTool::Soft => "Soft",
+            BrushTool::AlphaStamp => "Alpha",
+            BrushTool::Eraser => "Eraser",
+            BrushTool::Mask => "Mask",
+            BrushTool::FloodFill => "Fill",
+            BrushTool::Eyedropper => "Picker",
+            BrushTool::Line => "Line",
+            BrushTool::Rect => "Rect",
+            BrushTool::Ellipse => "Ellipse",
+            BrushTool::Smudge => "Smudge",
+            BrushTool::Gradient => "Grad",
+            BrushTool::SelectRect => "Select",
+            BrushTool::CloneStamp => "Clone",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -687,7 +797,105 @@ impl Camera3D {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum EnvironmentPreset {
+    #[default]
+    GodotDefaultSky,
+    DarkDungeon,
+    WarmSun,
+    StudioNeutral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnvironmentLightingSpec {
+    pub sky_top: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub ground_bottom: [f32; 3],
+    pub hemi_low: [f32; 3],
+    pub hemi_high: [f32; 3],
+    pub default_light_color: [f32; 3],
+    pub default_light_intensity: f32,
+    pub default_ambient_strength: f32,
+    pub default_bg_rgb: [u8; 3],
+}
+
+impl EnvironmentPreset {
+    pub const ALL: [EnvironmentPreset; 4] = [
+        EnvironmentPreset::GodotDefaultSky,
+        EnvironmentPreset::DarkDungeon,
+        EnvironmentPreset::WarmSun,
+        EnvironmentPreset::StudioNeutral,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EnvironmentPreset::GodotDefaultSky => "Godot Default Sky",
+            EnvironmentPreset::DarkDungeon => "Dark Dungeon",
+            EnvironmentPreset::WarmSun => "Warm Sun",
+            EnvironmentPreset::StudioNeutral => "Studio Neutral",
+        }
+    }
+
+    pub fn spec(&self) -> EnvironmentLightingSpec {
+        match self {
+            EnvironmentPreset::GodotDefaultSky => EnvironmentLightingSpec {
+                sky_top: [0.1221, 0.1746, 0.2623],
+                sky_horizon: [0.3763, 0.3864, 0.4072],
+                ground_bottom: [0.0331, 0.0242, 0.0160],
+                hemi_low: [0.115, 0.112, 0.118],
+                hemi_high: [0.210, 0.245, 0.310],
+                default_light_color: [1.0, 1.0, 1.0],
+                default_light_intensity: 1.0,
+                default_ambient_strength: 0.24,
+                default_bg_rgb: [40, 44, 52],
+            },
+            EnvironmentPreset::DarkDungeon => EnvironmentLightingSpec {
+                sky_top: [0.025, 0.032, 0.055],
+                sky_horizon: [0.055, 0.065, 0.095],
+                ground_bottom: [0.012, 0.013, 0.018],
+                hemi_low: [0.045, 0.048, 0.065],
+                hemi_high: [0.085, 0.098, 0.140],
+                default_light_color: [1.0, 0.72, 0.45],
+                default_light_intensity: 1.15,
+                default_ambient_strength: 0.16,
+                default_bg_rgb: [14, 16, 22],
+            },
+            EnvironmentPreset::WarmSun => EnvironmentLightingSpec {
+                sky_top: [0.24, 0.35, 0.56],
+                sky_horizon: [0.65, 0.48, 0.34],
+                ground_bottom: [0.075, 0.052, 0.035],
+                hemi_low: [0.16, 0.12, 0.09],
+                hemi_high: [0.34, 0.36, 0.42],
+                default_light_color: [1.0, 0.90, 0.72],
+                default_light_intensity: 1.35,
+                default_ambient_strength: 0.30,
+                default_bg_rgb: [64, 54, 48],
+            },
+            EnvironmentPreset::StudioNeutral => EnvironmentLightingSpec {
+                sky_top: [0.36, 0.36, 0.38],
+                sky_horizon: [0.28, 0.28, 0.29],
+                ground_bottom: [0.12, 0.12, 0.12],
+                hemi_low: [0.18, 0.18, 0.18],
+                hemi_high: [0.32, 0.32, 0.33],
+                default_light_color: [1.0, 1.0, 1.0],
+                default_light_intensity: 1.0,
+                default_ambient_strength: 0.48,
+                default_bg_rgb: [62, 62, 65],
+            },
+        }
+    }
+}
+
+fn default_parallax_scale() -> f32 {
+    0.04
+}
+
+fn default_parallax_steps() -> u32 {
+    16
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Viewport3DState {
     pub camera: Camera3D,
     pub mesh_primitive: MeshPrimitive,
@@ -701,6 +909,14 @@ pub struct Viewport3DState {
     pub show_wireframe: bool,
     pub auto_rotate: bool,
     pub solo: ChannelId,
+    #[serde(default)]
+    pub env_preset: EnvironmentPreset,
+    #[serde(default)]
+    pub parallax_enabled: bool,
+    #[serde(default = "default_parallax_scale")]
+    pub parallax_scale: f32,
+    #[serde(default = "default_parallax_steps")]
+    pub parallax_steps: u32,
 }
 
 impl Default for Viewport3DState {
@@ -718,6 +934,10 @@ impl Default for Viewport3DState {
             show_wireframe: false,
             auto_rotate: false,
             solo: ChannelId::Final,
+            env_preset: EnvironmentPreset::GodotDefaultSky,
+            parallax_enabled: false,
+            parallax_scale: default_parallax_scale(),
+            parallax_steps: default_parallax_steps(),
         }
     }
 }
@@ -733,6 +953,8 @@ impl Viewport3DState {
         }
         self.light_intensity = sanitize_f32(self.light_intensity, d.light_intensity, 0.0, 10.0);
         self.tiling = sanitize_f32(self.tiling, d.tiling, 0.25, 16.0);
+        self.parallax_scale = sanitize_f32(self.parallax_scale, d.parallax_scale, 0.0, 0.15);
+        self.parallax_steps = self.parallax_steps.clamp(4, 32);
     }
 }
 
@@ -856,6 +1078,8 @@ pub enum ControlAction {
     ToolEllipse,
     ToolSmudge,
     ToolGradient,
+    ToolSelectRect,
+    ToolCloneStamp,
     BrushSizeUp,
     BrushSizeDown,
     BrushOpacityUp,
@@ -868,6 +1092,11 @@ pub enum ControlAction {
     SwapColors,
     Undo,
     Redo,
+    QuickReExport,
+    CopySelection,
+    PasteSelection,
+    ClearSelection,
+    CaptureScreenshot3D,
     SoloFinal,
     SoloDiffuse,
     SoloHeight,
@@ -913,6 +1142,8 @@ impl Default for ControlBindings {
         bindings.insert(ControlAction::ToolEllipse, KeyBinding::new(KeyCode::O));
         bindings.insert(ControlAction::ToolSmudge, KeyBinding::new(KeyCode::J));
         bindings.insert(ControlAction::ToolGradient, KeyBinding::new(KeyCode::K));
+        bindings.insert(ControlAction::ToolSelectRect, KeyBinding::new(KeyCode::T));
+        bindings.insert(ControlAction::ToolCloneStamp, KeyBinding::new(KeyCode::C));
         bindings.insert(
             ControlAction::BrushSizeUp,
             KeyBinding::new(KeyCode::BracketRight),
@@ -955,6 +1186,26 @@ impl Default for ControlBindings {
             ControlAction::Redo,
             KeyBinding::with_mods(KeyCode::Y, true, false, false),
         );
+        bindings.insert(
+            ControlAction::QuickReExport,
+            KeyBinding::with_mods(KeyCode::E, true, true, false),
+        );
+        bindings.insert(
+            ControlAction::CopySelection,
+            KeyBinding::with_mods(KeyCode::C, true, false, false),
+        );
+        bindings.insert(
+            ControlAction::PasteSelection,
+            KeyBinding::with_mods(KeyCode::V, true, false, false),
+        );
+        bindings.insert(
+            ControlAction::ClearSelection,
+            KeyBinding::with_mods(KeyCode::D, true, false, false),
+        );
+        bindings.insert(
+            ControlAction::CaptureScreenshot3D,
+            KeyBinding::new(KeyCode::F12),
+        );
         bindings.insert(ControlAction::SoloFinal, KeyBinding::new(KeyCode::Num1));
         bindings.insert(ControlAction::SoloDiffuse, KeyBinding::new(KeyCode::Num2));
         bindings.insert(ControlAction::SoloHeight, KeyBinding::new(KeyCode::Num3));
@@ -981,6 +1232,19 @@ pub enum WorkspaceLayoutMode {
     SplitVertical,
     Viewport3DOnly,
     Viewport2DOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PanelDockMode {
+    #[default]
+    DockLeft,
+    DockRight,
+    Floating,
+    Hidden,
+}
+
+pub fn default_inspector_dock_mode() -> PanelDockMode {
+    PanelDockMode::DockRight
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1493,6 +1757,66 @@ impl GodotMaterialSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChannelPackSource {
+    #[default]
+    One,
+    Zero,
+    Ao,
+    Roughness,
+    Smoothness,
+    Metallic,
+    Height,
+    DiffuseAlpha,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelSlotSpec {
+    pub source: ChannelPackSource,
+    pub invert: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelPackTemplate {
+    pub name: String,
+    /// Suffix appended to sanitized asset stem (e.g. "_orm", "_maskmap", "_aorm", "_rma").
+    pub suffix: String,
+    /// [R, G, B, A] source specifications.
+    pub slots: [ChannelSlotSpec; 4],
+    /// When false, writes RGB (or RGBA with A=255); when true, packs slot[3] into alpha channel (e.g. Unity URP Mask Map).
+    pub use_alpha: bool,
+}
+
+impl Default for ChannelPackTemplate {
+    fn default() -> Self {
+        Self {
+            name: "ORM (AO / Rough / Metal)".to_string(),
+            suffix: "_orm".to_string(),
+            slots: [
+                ChannelSlotSpec {
+                    source: ChannelPackSource::Ao,
+                    invert: false,
+                },
+                ChannelSlotSpec {
+                    source: ChannelPackSource::Roughness,
+                    invert: false,
+                },
+                ChannelSlotSpec {
+                    source: ChannelPackSource::Metallic,
+                    invert: false,
+                },
+                ChannelSlotSpec {
+                    source: ChannelPackSource::One,
+                    invert: false,
+                },
+            ],
+            use_alpha: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
@@ -1502,6 +1826,8 @@ pub struct ExportOptions {
     pub flip_normal_y_dx: bool,
     pub suffixes: ExportChannelSuffixes,
     pub godot: GodotMaterialSettings,
+    #[serde(default)]
+    pub pack_template: Option<ChannelPackTemplate>,
 }
 
 impl Default for ExportOptions {
@@ -1513,6 +1839,7 @@ impl Default for ExportOptions {
             flip_normal_y_dx: false,
             suffixes: ExportChannelSuffixes::default(),
             godot: GodotMaterialSettings::default(),
+            pack_template: None,
         }
     }
 }
@@ -1537,6 +1864,11 @@ pub enum DialogPurpose {
     ImportAlphaPng,
     ImportPalette,
     ExportPalette(String),
+    SaveScreenshot3D,
+    BatchConvertInput,
+    BatchConvertOutput,
+    SaveMaterialPreset,
+    LoadMaterialPreset,
 }
 
 #[derive(Debug, Clone)]
@@ -1604,5 +1936,132 @@ pub fn compute_viewport_metrics(
         physical_width,
         physical_height,
         aspect_ratio,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn color_mask_rule_default_and_sanitize_finite() {
+        let mut rule = ColorMaskRule::default();
+        assert!(rule.enabled);
+        assert_eq!(rule.match_space, ColorMatchSpace::HsvRange);
+        assert_eq!(rule.strength, 1.0);
+
+        rule.tolerance = f32::NAN;
+        rule.feather = 5.0;
+        rule.min_saturation = -1.0;
+        rule.min_value = f32::INFINITY;
+        rule.strength = 2.5;
+        rule.metallic_override = Some(3.0);
+        rule.roughness_override = Some(0.0);
+        rule.height_override = Some(-0.5);
+        rule.emission_override = Some([15.0, f32::NAN, -1.0]);
+        rule.sanitize_finite();
+
+        assert_eq!(rule.tolerance, 24.0);
+        assert_eq!(rule.feather, 1.0);
+        assert_eq!(rule.min_saturation, 0.0);
+        assert_eq!(rule.min_value, 0.10);
+        assert_eq!(rule.strength, 1.0);
+        assert_eq!(rule.metallic_override, Some(1.0));
+        assert_eq!(rule.roughness_override, Some(0.04));
+        assert_eq!(rule.height_override, Some(0.0));
+        assert_eq!(rule.emission_override, Some([10.0, 0.0, 0.0]));
+
+        rule.match_space = ColorMatchSpace::RgbDistance;
+        rule.tolerance = 5.0;
+        rule.sanitize_finite();
+        assert_eq!(rule.tolerance, 1.0);
+    }
+
+    #[test]
+    fn environment_preset_specs_and_viewport_serde_defaults() {
+        let sky = EnvironmentPreset::GodotDefaultSky.spec();
+        assert_eq!(
+            sky.default_ambient_strength,
+            ViewportOptions::default().ambient_strength
+        );
+        assert_eq!(sky.sky_top, [0.1221, 0.1746, 0.2623]);
+        assert_eq!(EnvironmentPreset::ALL.len(), 4);
+        for preset in EnvironmentPreset::ALL {
+            assert!(!preset.label().is_empty());
+        }
+
+        // Legacy JSON missing new Viewport3DState fields deserializes with defaults
+        let legacy_json = r#"{
+            "camera": {
+                "nav_mode": "Orbit",
+                "projection": "Perspective",
+                "fov_deg": 45.0,
+                "ortho_scale": 1.6,
+                "target": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "orbit_yaw": 0.65,
+                "orbit_pitch": 0.42,
+                "orbit_distance": 3.2,
+                "fly_pos": {"x": 1.0, "y": 1.0, "z": 1.0},
+                "fly_yaw": 3.79,
+                "fly_pitch": -0.42,
+                "fly_speed": 4.5
+            },
+            "mesh_primitive": "Cube",
+            "light_preset": "Studio",
+            "light_azimuth": 0.65,
+            "light_elevation": 0.85,
+            "light_color": [1.0, 1.0, 1.0],
+            "light_intensity": 1.0,
+            "tiling": 1.0,
+            "nearest_filter": true,
+            "show_wireframe": false,
+            "auto_rotate": false,
+            "solo": "Final"
+        }"#;
+        let mut vp: Viewport3DState = serde_json::from_str(legacy_json).expect("legacy viewport");
+        assert_eq!(vp.env_preset, EnvironmentPreset::GodotDefaultSky);
+        assert!(!vp.parallax_enabled);
+        assert_eq!(vp.parallax_scale, 0.04);
+        assert_eq!(vp.parallax_steps, 16);
+
+        vp.parallax_scale = 2.0;
+        vp.parallax_steps = 100;
+        vp.sanitize_finite();
+        assert_eq!(vp.parallax_scale, 0.15);
+        assert_eq!(vp.parallax_steps, 32);
+    }
+
+    #[test]
+    fn control_bindings_new_actions_have_zero_collisions() {
+        let ctrl = ControlBindings::default();
+        let new_actions = [
+            ControlAction::ToolSelectRect,
+            ControlAction::ToolCloneStamp,
+            ControlAction::QuickReExport,
+            ControlAction::CopySelection,
+            ControlAction::PasteSelection,
+            ControlAction::ClearSelection,
+            ControlAction::CaptureScreenshot3D,
+        ];
+        let mut seen_new = HashSet::new();
+        for &act in &new_actions {
+            let kb = ctrl.binding_for(act);
+            assert!(seen_new.insert(kb), "Duplicate among new bindings: {act:?}");
+            let matching = ctrl.actions_for_key(kb);
+            assert_eq!(
+                matching,
+                vec![act],
+                "Unexpected collision for {act:?}: {matching:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_options_legacy_json_defaults_pack_template_none() {
+        let legacy_json = r#"{"flip_normal_y_dx": true}"#;
+        let opts: ExportOptions = serde_json::from_str(legacy_json).expect("legacy export opts");
+        assert!(opts.flip_normal_y_dx);
+        assert!(opts.pack_template.is_none());
     }
 }

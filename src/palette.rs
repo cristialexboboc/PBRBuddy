@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -1255,6 +1255,34 @@ impl PaletteLibrary {
         id
     }
 
+    pub fn extract_and_add_palette(
+        &mut self,
+        name: impl Into<String>,
+        rgba: &[u8],
+        count: usize,
+    ) -> usize {
+        let raw_name = name.into();
+        let clean_name = if raw_name.trim().is_empty() {
+            "Extracted Palette".to_string()
+        } else {
+            raw_name.trim().to_string()
+        };
+        let id = make_unique_id(&self.palettes, &clean_name);
+        let colors: Vec<[u8; 3]> = extract_palette_median_cut(rgba, count)
+            .into_iter()
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        self.palettes.push(ColorPalette {
+            id: id.clone(),
+            name: clean_name,
+            tags: vec!["extracted".to_string()],
+            colors,
+            source: PaletteSource::Custom,
+        });
+        self.active_palette_id = id;
+        self.palettes.len() - 1
+    }
+
     pub fn add_imported_palette(&mut self, mut pal: ColorPalette) -> String {
         if pal.name.trim().is_empty() {
             pal.name = "Imported Palette".to_string();
@@ -1934,6 +1962,185 @@ pub fn export_palette_to_path(path: &Path, pal: &ColorPalette) -> Result<(), Str
             "Unsupported palette extension '.{other}' (expected .gpl, .hex, .pal, or .png)"
         )),
     }
+}
+
+// ============================================================================
+// Median-Cut Palette Extraction
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct MedianCutBox {
+    entries: Vec<([u8; 3], u64)>,
+}
+
+impl MedianCutBox {
+    fn from_entries(entries: Vec<([u8; 3], u64)>) -> Self {
+        Self { entries }
+    }
+
+    fn can_split(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    fn weighted_variance(&self) -> f64 {
+        if self.entries.len() <= 1 {
+            return 0.0;
+        }
+        let mut total_w = 0.0f64;
+        let mut sum_r = 0.0f64;
+        let mut sum_g = 0.0f64;
+        let mut sum_b = 0.0f64;
+        for &(rgb, count) in &self.entries {
+            let w = count as f64;
+            total_w += w;
+            sum_r += (rgb[0] as f64) * w;
+            sum_g += (rgb[1] as f64) * w;
+            sum_b += (rgb[2] as f64) * w;
+        }
+        if total_w <= 0.0 {
+            return 0.0;
+        }
+        let mr = sum_r / total_w;
+        let mg = sum_g / total_w;
+        let mb = sum_b / total_w;
+        let mut sse = 0.0f64;
+        for &(rgb, count) in &self.entries {
+            let w = count as f64;
+            let dr = (rgb[0] as f64) - mr;
+            let dg = (rgb[1] as f64) - mg;
+            let db = (rgb[2] as f64) - mb;
+            sse += w * (dr * dr + dg * dg + db * db);
+        }
+        sse
+    }
+
+    fn split(mut self) -> (Self, Self) {
+        let mut min_rgb = [u8::MAX; 3];
+        let mut max_rgb = [u8::MIN; 3];
+        let mut total_w: u64 = 0;
+
+        for &(rgb, count) in &self.entries {
+            for ch in 0..3 {
+                min_rgb[ch] = min_rgb[ch].min(rgb[ch]);
+                max_rgb[ch] = max_rgb[ch].max(rgb[ch]);
+            }
+            total_w = total_w.saturating_add(count);
+        }
+
+        let range_r = max_rgb[0].saturating_sub(min_rgb[0]);
+        let range_g = max_rgb[1].saturating_sub(min_rgb[1]);
+        let range_b = max_rgb[2].saturating_sub(min_rgb[2]);
+        let split_ch = if range_r >= range_g && range_r >= range_b {
+            0
+        } else if range_g >= range_b {
+            1
+        } else {
+            2
+        };
+
+        self.entries
+            .sort_unstable_by_key(|&(rgb, _)| (rgb[split_ch], rgb[0], rgb[1], rgb[2]));
+
+        let len = self.entries.len();
+        let half = total_w / 2;
+        let mut acc: u64 = 0;
+        let mut split_idx = len / 2;
+        for (i, &(_, count)) in self.entries.iter().enumerate() {
+            acc = acc.saturating_add(count);
+            if acc >= half {
+                if i == 0 {
+                    split_idx = 1;
+                } else {
+                    let prev_acc = acc - count;
+                    let diff_before = half.saturating_sub(prev_acc);
+                    let diff_after = acc.saturating_sub(half);
+                    split_idx = if diff_before < diff_after {
+                        i
+                    } else {
+                        (i + 1).min(len - 1)
+                    };
+                }
+                break;
+            }
+        }
+        let split_idx = split_idx.clamp(1, len - 1);
+        let right = self.entries.split_off(split_idx);
+        (Self::from_entries(self.entries), Self::from_entries(right))
+    }
+
+    fn weighted_mean_rgba(&self) -> [u8; 4] {
+        let mut total_w: u128 = 0;
+        let mut sum_r: u128 = 0;
+        let mut sum_g: u128 = 0;
+        let mut sum_b: u128 = 0;
+        for &(rgb, count) in &self.entries {
+            let w = count as u128;
+            total_w += w;
+            sum_r += (rgb[0] as u128) * w;
+            sum_g += (rgb[1] as u128) * w;
+            sum_b += (rgb[2] as u128) * w;
+        }
+        if total_w == 0 {
+            return [0, 0, 0, 255];
+        }
+        let half = total_w / 2;
+        let r = ((sum_r + half) / total_w).min(255) as u8;
+        let g = ((sum_g + half) / total_w).min(255) as u8;
+        let b = ((sum_b + half) / total_w).min(255) as u8;
+        [r, g, b, 255]
+    }
+}
+
+pub fn extract_palette_median_cut(rgba: &[u8], target_count: usize) -> Vec<[u8; 4]> {
+    if rgba.is_empty() || target_count == 0 {
+        return Vec::new();
+    }
+
+    let mut hist: BTreeMap<[u8; 3], u64> = BTreeMap::new();
+    for px in rgba.chunks_exact(4) {
+        if px[3] > 0 {
+            *hist.entry([px[0], px[1], px[2]]).or_insert(0) += 1;
+        }
+    }
+
+    if hist.is_empty() {
+        return Vec::new();
+    }
+
+    let effective_target = target_count.clamp(1, hist.len());
+    let entries: Vec<([u8; 3], u64)> = hist.into_iter().collect();
+    let mut boxes = Vec::with_capacity(effective_target);
+    boxes.push(MedianCutBox::from_entries(entries));
+
+    while boxes.len() < effective_target {
+        let mut best_idx = None;
+        let mut best_var = -1.0f64;
+        for (i, b) in boxes.iter().enumerate() {
+            if !b.can_split() {
+                continue;
+            }
+            let var = b.weighted_variance();
+            if var > best_var {
+                best_var = var;
+                best_idx = Some(i);
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        let box_to_split = boxes.swap_remove(idx);
+        let (left, right) = box_to_split.split();
+        boxes.push(left);
+        boxes.push(right);
+    }
+
+    let mut colors: Vec<[u8; 4]> = boxes.iter().map(|b| b.weighted_mean_rgba()).collect();
+    colors.sort_unstable_by_key(|c| {
+        let luma = 299u32 * (c[0] as u32) + 587u32 * (c[1] as u32) + 114u32 * (c[2] as u32);
+        (luma, c[0], c[1], c[2])
+    });
+    colors.dedup();
+    colors
 }
 
 #[cfg(test)]

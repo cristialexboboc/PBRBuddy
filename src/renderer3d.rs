@@ -1,7 +1,9 @@
+use std::path::Path;
+
 use crate::math::{clamp, lerp, Vec3, Vec4};
 use crate::types::{
-    ChannelId, ChannelMask, LightPreset, MeshData, PbrMaps, ProjectionMode, Viewport3DState,
-    ViewportOptions,
+    ChannelId, ChannelMask, EnvironmentLightingSpec, LightPreset, MeshData, PbrMaps,
+    ProjectionMode, Viewport3DState, ViewportOptions,
 };
 pub use crate::types::{compute_viewport_metrics, ViewportMetrics};
 
@@ -140,17 +142,115 @@ fn sample_texel(maps: &PbrMaps, x: usize, y: usize) -> SampledPbr {
     }
 }
 
-fn sample_maps(
+fn sample_height_tiled(
     maps: &PbrMaps,
     mask: &ChannelMask,
-    u: f32,
-    v: f32,
-    tiling: f32,
+    tu_raw: f32,
+    tv_raw: f32,
+    nearest: bool,
+) -> f32 {
+    if !mask.height {
+        return 0.5;
+    }
+    let w = maps.width as usize;
+    let h = maps.height as usize;
+    if w == 0 || h == 0 || !tu_raw.is_finite() || !tv_raw.is_finite() {
+        return 0.5;
+    }
+
+    let tu = tu_raw.rem_euclid(1.0);
+    let tv = tv_raw.rem_euclid(1.0);
+    if nearest || (w == 1 && h == 1) {
+        let tx = ((tu * w as f32).floor() as usize).min(w - 1);
+        let ty = ((tv * h as f32).floor() as usize).min(h - 1);
+        maps.height_map.get(ty * w + tx).copied().unwrap_or(0.5)
+    } else {
+        let fx = tu * w as f32 - 0.5;
+        let fy = tv * h as f32 - 0.5;
+        let x0f = fx.floor();
+        let y0f = fy.floor();
+        let tx = fx - x0f;
+        let ty = fy - y0f;
+
+        let x0 = (x0f as isize).rem_euclid(w as isize) as usize;
+        let y0 = (y0f as isize).rem_euclid(h as isize) as usize;
+        let x1 = (x0 + 1) % w;
+        let y1 = (y0 + 1) % h;
+
+        let h00 = maps.height_map.get(y0 * w + x0).copied().unwrap_or(0.5);
+        let h10 = maps.height_map.get(y0 * w + x1).copied().unwrap_or(0.5);
+        let h01 = maps.height_map.get(y1 * w + x0).copied().unwrap_or(0.5);
+        let h11 = maps.height_map.get(y1 * w + x1).copied().unwrap_or(0.5);
+        lerp(lerp(h00, h10, tx), lerp(h01, h11, tx), ty)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_parallax_uv(
+    maps: &PbrMaps,
+    mask: &ChannelMask,
+    tu_raw: f32,
+    tv_raw: f32,
+    nearest: bool,
+    view_ts: [f32; 3],
+    scale: f32,
+    steps: u32,
+) -> (f32, f32) {
+    if !mask.height || !scale.is_finite() || scale <= 0.0001 {
+        return (tu_raw, tv_raw);
+    }
+    let vz = view_ts[2].max(0.15);
+    let steps = steps.clamp(4, 32);
+    let layer_depth = 1.0 / steps as f32;
+    let p_x = (view_ts[0] / vz) * scale;
+    let p_y = (view_ts[1] / vz) * scale;
+    let dx = p_x * layer_depth;
+    let dy = p_y * layer_depth;
+
+    let mut cur_u = tu_raw;
+    let mut cur_v = tv_raw;
+    let mut cur_layer = 0.0f32;
+    let mut cur_depth = 1.0 - sample_height_tiled(maps, mask, cur_u, cur_v, nearest);
+    let mut prev_u = cur_u;
+    let mut prev_v = cur_v;
+    let mut prev_layer = 0.0f32;
+    let mut prev_depth = cur_depth;
+
+    for _ in 0..steps {
+        if cur_layer >= cur_depth {
+            break;
+        }
+        prev_u = cur_u;
+        prev_v = cur_v;
+        prev_layer = cur_layer;
+        prev_depth = cur_depth;
+        cur_u -= dx;
+        cur_v -= dy;
+        cur_layer += layer_depth;
+        cur_depth = 1.0 - sample_height_tiled(maps, mask, cur_u, cur_v, nearest);
+    }
+
+    let after_depth = cur_depth - cur_layer;
+    let before_depth = prev_depth - prev_layer;
+    let denom = after_depth - before_depth;
+    let weight = if denom.abs() > 1e-5 {
+        (after_depth / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (lerp(cur_u, prev_u, weight), lerp(cur_v, prev_v, weight))
+}
+
+fn sample_maps_tiled(
+    maps: &PbrMaps,
+    mask: &ChannelMask,
+    tu_raw: f32,
+    tv_raw: f32,
     nearest: bool,
 ) -> SampledPbr {
     let w = maps.width as usize;
     let h = maps.height as usize;
-    if w == 0 || h == 0 || !u.is_finite() || !v.is_finite() || !tiling.is_finite() {
+    if w == 0 || h == 0 || !tu_raw.is_finite() || !tv_raw.is_finite() {
         return SampledPbr {
             diffuse: [0.5, 0.5, 0.5],
             height: 0.5,
@@ -162,8 +262,8 @@ fn sample_maps(
         };
     }
 
-    let tu = (u * tiling).rem_euclid(1.0);
-    let tv = (v * tiling).rem_euclid(1.0);
+    let tu = tu_raw.rem_euclid(1.0);
+    let tv = tv_raw.rem_euclid(1.0);
 
     let mut out = if nearest || (w == 1 && h == 1) {
         let tx = ((tu * w as f32).floor() as usize).min(w - 1);
@@ -287,13 +387,14 @@ fn sample_godot_sky_linear(
     light_dir: Vec3,
     lc: [f32; 3],
     l_int: f32,
+    env_spec: &EnvironmentLightingSpec,
 ) -> [f32; 3] {
     let (sn, cs) = env_rot.sin_cos();
     let rd = Vec3::new(dir.x * cs - dir.z * sn, dir.y, dir.x * sn + dir.z * cs).normalize_or(dir);
 
-    let sky_top = [0.1221f32, 0.1746, 0.2623];
-    let sky_horizon = [0.3763f32, 0.3864, 0.4072];
-    let gnd_bottom = [0.0331f32, 0.0242, 0.0160];
+    let sky_top = env_spec.sky_top;
+    let sky_horizon = env_spec.sky_horizon;
+    let gnd_bottom = env_spec.ground_bottom;
 
     let sharp = if rd.y >= 0.0 {
         let t = rd.y.max(1e-5).powf(0.15);
@@ -313,9 +414,9 @@ fn sample_godot_sky_linear(
 
     let h_t = (rd.y * 0.5 + 0.5).clamp(0.0, 1.0);
     let hemi = [
-        lerp(0.115, 0.210, h_t),
-        lerp(0.112, 0.245, h_t),
-        lerp(0.118, 0.310, h_t),
+        lerp(env_spec.hemi_low[0], env_spec.hemi_high[0], h_t),
+        lerp(env_spec.hemi_low[1], env_spec.hemi_high[1], h_t),
+        lerp(env_spec.hemi_low[2], env_spec.hemi_high[2], h_t),
     ];
     let az = lerp(
         (0.92 + 0.12 * rd.x + 0.08 * rd.z).clamp(0.78, 1.12),
@@ -332,6 +433,19 @@ fn sample_godot_sky_linear(
         lerp(sharp[1], hemi[1], rough * 0.70) * az + lc[1] * sun_glow,
         lerp(sharp[2], hemi[2], rough * 0.70) * az + lc[2] * sun_glow,
     ]
+}
+
+#[inline]
+fn compute_tbn(surf_n: Vec3, surf_t: Vec4) -> (Vec3, Vec3, Vec3) {
+    let n = surf_n.normalize_or(Vec3::Y);
+    let raw_t = surf_t.xyz();
+    let t = (raw_t - n * n.dot(raw_t)).normalize_or(if n.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Z
+    });
+    let b = n.cross(t) * if surf_t.w < 0.0 { -1.0 } else { 1.0 };
+    (t, b, n)
 }
 
 #[inline]
@@ -394,10 +508,7 @@ fn shade_pixel(
     }
 
     // Tangent-space normal perturbation
-    let n = surf_n.normalize_or(Vec3::Y);
-    let raw_t = surf_t.xyz();
-    let t = (raw_t - n * n.dot(raw_t)).normalize_or(if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z });
-    let b = n.cross(t) * if surf_t.w < 0.0 { -1.0 } else { 1.0 };
+    let (t, b, n) = compute_tbn(surf_n, surf_t);
 
     let world_n = (t * sampled.normal[0] + b * sampled.normal[1] + n * sampled.normal[2])
         .normalize_or(n);
@@ -464,8 +575,25 @@ fn shade_pixel(
     } else {
         0.0
     };
-    let spec_env = sample_godot_sky_linear(refl_dir, rough, env_rot, light_dir, lc, intensity);
-    let diff_env = sample_godot_sky_linear(world_n, 1.0, env_rot, light_dir, lc, intensity);
+    let env_spec = state.env_preset.spec();
+    let spec_env = sample_godot_sky_linear(
+        refl_dir,
+        rough,
+        env_rot,
+        light_dir,
+        lc,
+        intensity,
+        &env_spec,
+    );
+    let diff_env = sample_godot_sky_linear(
+        world_n,
+        1.0,
+        env_rot,
+        light_dir,
+        lc,
+        intensity,
+        &env_spec,
+    );
 
     let brdf_ab = env_brdf_approx(rough, ndotv);
     let spec_ao = ((ndotv + ao).max(1e-5).powf((-16.0 * rough - 1.0).exp2()) - 1.0 + ao).clamp(0.0, 1.0);
@@ -747,7 +875,29 @@ pub fn render_scene_rgba_ex(
                             (eye_pos - world_pos).normalize_or(ortho_view_dir)
                         };
 
-                        let sampled = sample_maps(maps, material_channels, u, v, tiling, nearest);
+                        let (mut tu, mut tv) = (u * tiling, v * tiling);
+                        if state.parallax_enabled
+                            && state.parallax_scale.is_finite()
+                            && state.parallax_scale > 0.0001
+                        {
+                            let (t, b, n) = compute_tbn(surf_n, surf_t);
+                            let scale = state.parallax_scale.clamp(0.0, 0.15);
+                            let (pu, pv) = apply_parallax_uv(
+                                maps,
+                                material_channels,
+                                tu,
+                                tv,
+                                nearest,
+                                [view_dir.dot(t), view_dir.dot(b), view_dir.dot(n)],
+                                scale,
+                                state.parallax_steps,
+                            );
+                            tu = pu;
+                            tv = pv;
+                        }
+
+                        let sampled =
+                            sample_maps_tiled(maps, material_channels, tu, tv, nearest);
                         let rgb = shade_pixel(
                             sampled,
                             surf_n,
@@ -776,6 +926,94 @@ pub fn render_scene_rgba_ex(
     }
 
     rgba
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn capture_software_screenshot_rgba(
+    meshes: &[MeshData],
+    maps: &PbrMaps,
+    state: &Viewport3DState,
+    viewport_opts: &ViewportOptions,
+    material_channels: &ChannelMask,
+    width: u32,
+    height: u32,
+    bg_rgb: [u8; 3],
+) -> Vec<u8> {
+    let w = width.max(1);
+    let h = height.max(1);
+    render_scene_rgba_ex(
+        meshes,
+        maps,
+        state,
+        viewport_opts,
+        material_channels,
+        w,
+        h,
+        bg_rgb,
+    )
+}
+
+pub fn encode_and_save_rgba(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("Screenshot dimensions must be non-zero".to_string());
+    }
+    let expected_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Screenshot dimensions overflow".to_string())?;
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "Invalid RGBA buffer length: expected {expected_len}, got {}",
+            rgba.len()
+        ));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let fmt = match ext.as_str() {
+        "png" => image::ImageFormat::Png,
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "bmp" => image::ImageFormat::Bmp,
+        _ => {
+            return Err(format!(
+                "Unsupported screenshot image format '.{ext}' (expected .png, .jpg, .jpeg, or .bmp)"
+            ));
+        }
+    };
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create directory {}: {e}", parent.display())
+            })?;
+        }
+    }
+
+    match fmt {
+        image::ImageFormat::Png | image::ImageFormat::Bmp => {
+            let img =
+                image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba.to_vec())
+                    .ok_or_else(|| "Invalid RGBA buffer for image encoding".to_string())?;
+            img.save_with_format(path, fmt)
+                .map_err(|e| format!("Failed to save screenshot {}: {e}", path.display()))
+        }
+        image::ImageFormat::Jpeg => {
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let img = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(w, h, rgb)
+                .ok_or_else(|| "Invalid RGB buffer for JPEG encoding".to_string())?;
+            img.save_with_format(path, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("Failed to save screenshot {}: {e}", path.display()))
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]

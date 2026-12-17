@@ -9,10 +9,12 @@ use serde_json::{json, Value};
 
 use crate::pbr::{height_to_r16, solo_channel_rgba};
 use crate::types::{
-    ChannelId, ChannelMask, ChannelParams, ExportFormat, ExportOptions, ExportPresetKind,
-    GodotCullMode, GodotDiffuseMode, GodotShadingMode, GodotSpecularMode, GodotTextureFilter,
-    GodotTransparency, MeshData, PbrMaps, ResizeFilter,
+    ChannelId, ChannelMask, ChannelPackSource, ChannelParams, ExportFormat, ExportOptions,
+    ExportPresetKind, GodotCullMode, GodotDiffuseMode, GodotShadingMode, GodotSpecularMode,
+    GodotTextureFilter, GodotTransparency, MeshData, PbrMaps, ResizeFilter,
 };
+
+pub use crate::presets::{batch_convert_folder, BatchConvertConfig, BatchConvertReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageExportFormat {
@@ -619,7 +621,25 @@ pub fn export_texture_set_with_options(
         record(p);
     }
 
-    if mask.ao || mask.roughness || mask.metallic {
+    if let Some(ref tpl) = options.pack_template {
+        let active_slots = if tpl.use_alpha { 4 } else { 3 };
+        let tpl_uses_enabled = tpl.slots[..active_slots].iter().any(|slot| match slot.source {
+            ChannelPackSource::Ao => mask.ao,
+            ChannelPackSource::Roughness | ChannelPackSource::Smoothness => mask.roughness,
+            ChannelPackSource::Metallic => mask.metallic,
+            ChannelPackSource::Height => mask.height,
+            ChannelPackSource::DiffuseAlpha => mask.diffuse,
+            ChannelPackSource::One | ChannelPackSource::Zero => false,
+        });
+        if mask.ao || mask.roughness || mask.metallic || tpl_uses_enabled {
+            let tpl_suf = crate::export_templates::sanitize_template_suffix(&tpl.suffix);
+            let p = out_dir.join(format!("{base}{tpl_suf}.{ext}"));
+            let packed =
+                crate::export_templates::pack_channels_with_template(&prepared, mask, tpl);
+            save_rgba_image(&p, prepared.width, prepared.height, packed, fmt)?;
+            record(p);
+        }
+    } else if mask.ao || mask.roughness || mask.metallic {
         let p = out_dir.join(format!("{base}{}.{ext}", sanitize_suffix(&suf.orm, "_orm")));
         save_rgba_image(
             &p,

@@ -13,7 +13,7 @@ use crate::brushes::{bundled_alphas, BUNDLED_ALPHA_ATTRIBUTION};
 use crate::export::{sanitize_asset_name, ImageExportFormat};
 use crate::filters::{apply_extended_filters, apply_retro_filters, palette_colors};
 use crate::gl_viewport::{build_gl_draw_params_ex, GlDrawParams, GlViewportScene};
-use crate::history::{PatchTarget, UndoHistory};
+use crate::history::{notify_layer_mutated, PatchTarget, UndoHistory};
 use crate::layers::{symmetry_points, CompositeCache};
 use crate::layout::{
     adaptive_grid_columns, effective_ui_scale, solve_dock_widths, solve_hud_badges,
@@ -24,11 +24,26 @@ use crate::mesh::{
 };
 use crate::palette::PaletteLibrary;
 use crate::pbr::{
-    apply_channel_mask_neutral, derive_pbr_maps_into, downsample_rgba_proxy,
+    apply_channel_mask_neutral, derive_pbr_maps_with_rules_into, downsample_rgba_proxy,
     generate_sample_crate_texture, solo_channel_rgba,
 };
 use crate::preferences::{Preferences, PreferencesSection};
+use crate::presets::{
+    batch_convert_folder, builtin_material_presets, load_material_preset_from_path,
+    load_user_presets_from_dir, presets_dir, save_material_preset_to_path, BatchConvertConfig,
+    MaterialPreset,
+};
 use crate::project::{load_project, save_project, PbrProject};
+use crate::raycast3d::{
+    compute_hit_world_radius, collect_3d_seam_texels, raycast_scene_ex, screen_point_to_ray,
+    SeamTexelSample,
+};
+use crate::selection::{
+    copy_mask_selection, copy_selection, flip_mask_horizontal, flip_mask_vertical,
+    flip_region_horizontal, flip_region_vertical, nudge_mask_pixels, nudge_selection_pixels,
+    paste_clipboard_into, paste_clipboard_into_mask, rotate_mask_90_ccw, rotate_mask_90_cw,
+    rotate_region_90_ccw, rotate_region_90_cw, ClipboardBuffer, SelectionRect,
+};
 use crate::theme::{
     all_themes, apply_vgui_style_with_options, paint_hud_badge_clipped, paint_raised_bevel,
     paint_sunken_bevel, theme_label, theme_short_name, vgui_button, vgui_panel_frame,
@@ -36,14 +51,16 @@ use crate::theme::{
 };
 use crate::types::{
     compute_viewport_metrics, BlendMode, BrushAlpha, BrushOptions, BrushTool, ChannelId,
-    ChannelMask, ChannelParams, ControlAction, ControlBindings, DialogPurpose, DialogRequest,
-    DialogResult, DitherMode, ExportOptions, ExtendedFilterOptions, KeyBinding, KeyCode, Layer,
-    LayerKind, LayerStack, LightPreset, MeshData, MeshPrimitive, NavMode, PaintMaterial,
-    PalettePreset, PbrGeneratorOptions, PbrMaps, ProjectionMode, ResizeFilter, RetroFilterSettings,
+    ChannelMask, ChannelParams, ColorMaskRule, ControlAction, ControlBindings, DialogPurpose,
+    DialogRequest, DialogResult, DitherMode, EnvironmentPreset, ExportOptions, ExportTargetKind,
+    ExtendedFilterOptions, KeyBinding, KeyCode, Layer, LayerKind, LayerStack, LightPreset,
+    MeshData, MeshPrimitive, NavMode, PaintMaterial, PalettePreset, PanelDockMode,
+    PbrGeneratorOptions, PbrMaps, ProjectionMode, ResizeFilter, RetroFilterSettings,
     TabletSettings, ThemeId, Viewport3DState, ViewportOptions, WorkspaceLayoutMode,
 };
 use crate::ui_export::{DialogRunner, ExportUiState};
 use crate::ui_palette::PaletteUiState;
+use crate::ui_pbr::PbrRulesUiState;
 use crate::ui_preferences::{action_label, format_binding, render_preferences_modal};
 
 // ============================================================================
@@ -242,7 +259,7 @@ pub fn build_brush_preview_geometry(
     let mut points = Vec::new();
     let sym_pts = if matches!(
         tool,
-        BrushTool::Eyedropper | BrushTool::FloodFill | BrushTool::Gradient
+        BrushTool::Eyedropper | BrushTool::FloodFill | BrushTool::Gradient | BrushTool::SelectRect
     ) {
         vec![[cx_raw, cy_raw]]
     } else {
@@ -350,7 +367,10 @@ pub fn build_brush_preview_geometry(
         && canvas_h > 0
         && !matches!(
             tool,
-            BrushTool::Eyedropper | BrushTool::FloodFill | BrushTool::Gradient
+            BrushTool::Eyedropper
+                | BrushTool::FloodFill
+                | BrushTool::Gradient
+                | BrushTool::SelectRect
         )
     {
         let wf = canvas_w as f32;
@@ -585,6 +605,16 @@ pub struct PbrBuddyApp {
     pub viewport_options: ViewportOptions,
     pub export_options: ExportOptions,
     pub locked_alpha_layer_ids: BTreeSet<u64>,
+    pub color_mask_rules: Vec<ColorMaskRule>,
+    pub picking_rule_color_idx: Option<usize>,
+    pub pbr_rules_ui: PbrRulesUiState,
+    pub available_presets: Vec<MaterialPreset>,
+    pub last_project_export_dir: Option<PathBuf>,
+    pub last_export_target: Option<ExportTargetKind>,
+    pub watched_base_image: Option<PathBuf>,
+    pub watch_base_image_enabled: bool,
+    last_watched_meta: Option<(Option<std::time::SystemTime>, u64)>,
+    last_watch_poll_at: Instant,
     pub dialog_runner: DialogRunner,
     pub export_ui: ExportUiState,
     pub dirty_project: bool,
@@ -598,8 +628,11 @@ pub struct PbrBuddyApp {
     pub show_preferences_modal: bool,
     pub preferences_tab: PreferencesSection,
     pub layout_mode: WorkspaceLayoutMode,
+    pub tools_panel_dock: PanelDockMode,
+    pub inspector_panel_dock: PanelDockMode,
     pub left_dock_width: f32,
     pub right_dock_width: f32,
+    last_dock_window_w: f32,
     gl_viewport: GlViewportScene,
     mesh_version: u64,
     maps_version: u64,
@@ -655,6 +688,21 @@ pub struct PbrBuddyApp {
     stroke_snapshot_pushed: bool,
     last_stroke_end_pt: Option<[f32; 2]>,
     brush_adjust_drag: Option<BrushAdjustDrag>,
+    drag_tile_offset_2d: [f32; 2],
+
+    pub selection_2d: Option<SelectionRect>,
+    pub clipboard_2d: Option<ClipboardBuffer>,
+    selection_drag_start: Option<[i32; 2]>,
+    pub clone_source: Option<[f32; 2]>,
+    clone_stroke_offset: Option<[f32; 2]>,
+    clone_source_snapshot: Option<Vec<u8>>,
+    pub clone_picking: bool,
+
+    pub paint_3d_enabled: bool,
+    last_paint_3d_screen_pos: Option<[f32; 2]>,
+    painting_3d_active: bool,
+    pending_screenshot_save: bool,
+    captured_screenshot_rgba: Option<(u32, u32, Vec<u8>)>,
 
     pub show_grid_2d: bool,
     pub show_uv_2d: bool,
@@ -676,6 +724,7 @@ pub struct PbrBuddyApp {
     pub show_controls_modal: bool,
     pub capturing_action: Option<ControlAction>,
     pub show_overview_modal: bool,
+    pub help_ui: crate::ui_help::HelpUiState,
     pub is_fullscreen: bool,
     pub recent_colors: Vec<[u8; 4]>,
     pub dither_palette_search: String,
@@ -755,10 +804,11 @@ impl PbrBuddyApp {
         let material_channels = ChannelMask::all();
         let mut composite_cache = CompositeCache::new();
         let mut cached_maps = PbrMaps::neutral(0, 0);
-        layers.composite_with_cache_into(
+        layers.composite_with_cache_with_rules_into(
             &channel_params,
             &pbr_options,
             &material_channels,
+            &[],
             &mut composite_cache,
             &mut cached_maps,
         );
@@ -769,6 +819,8 @@ impl PbrBuddyApp {
         let fg_color = [0xC4, 0x7A, 0x3A, 255];
         let prefs = Preferences::default();
         let export_ui = ExportUiState::new(prefs.export.last_export_dir.as_deref());
+        let last_project_export_dir = prefs.export.last_export_dir.clone();
+        let available_presets = Self::load_all_presets();
 
         Self {
             project_name: "rust_crate_retro".to_string(),
@@ -792,6 +844,16 @@ impl PbrBuddyApp {
             viewport_options: ViewportOptions::default(),
             export_options: ExportOptions::default(),
             locked_alpha_layer_ids: BTreeSet::new(),
+            color_mask_rules: Vec::new(),
+            picking_rule_color_idx: None,
+            pbr_rules_ui: PbrRulesUiState::default(),
+            available_presets,
+            last_project_export_dir,
+            last_export_target: None,
+            watched_base_image: None,
+            watch_base_image_enabled: false,
+            last_watched_meta: None,
+            last_watch_poll_at: Instant::now(),
             dialog_runner: DialogRunner::new(),
             export_ui,
             dirty_project: false,
@@ -801,8 +863,11 @@ impl PbrBuddyApp {
             last_window_title: String::new(),
 
             layout_mode: prefs.general.layout_mode,
+            tools_panel_dock: prefs.general.tools_panel_dock,
+            inspector_panel_dock: prefs.general.inspector_panel_dock,
             left_dock_width: prefs.general.left_dock_width,
             right_dock_width: prefs.general.right_dock_width,
+            last_dock_window_w: 0.0,
             gl_viewport: GlViewportScene::new(),
             mesh_version: 1,
             maps_version: 1,
@@ -861,6 +926,21 @@ impl PbrBuddyApp {
             stroke_snapshot_pushed: false,
             last_stroke_end_pt: None,
             brush_adjust_drag: None,
+            drag_tile_offset_2d: [0.0, 0.0],
+
+            selection_2d: None,
+            clipboard_2d: None,
+            selection_drag_start: None,
+            clone_source: None,
+            clone_stroke_offset: None,
+            clone_source_snapshot: None,
+            clone_picking: false,
+
+            paint_3d_enabled: false,
+            last_paint_3d_screen_pos: None,
+            painting_3d_active: false,
+            pending_screenshot_save: false,
+            captured_screenshot_rgba: None,
 
             show_grid_2d: prefs.painting.show_grid_2d,
             show_uv_2d: false,
@@ -886,6 +966,7 @@ impl PbrBuddyApp {
             show_controls_modal: false,
             capturing_action: None,
             show_overview_modal: false,
+            help_ui: Default::default(),
             is_fullscreen: false,
             recent_colors: vec![fg_color, [0x3A, 0x42, 0x34, 255]],
             dither_palette_search: String::new(),
@@ -1043,6 +1124,11 @@ impl PbrBuddyApp {
         };
     }
 
+    pub fn open_help_topic(&mut self, topic: crate::ui_help::HelpTopic) {
+        self.help_ui.active_topic = topic;
+        self.show_overview_modal = true;
+    }
+
     /// Applies all six sections of `prefs` live to application state and optionally updates `egui::Context`.
     pub fn apply_preferences(&mut self, mut prefs: Preferences, ctx: Option<&egui::Context>) {
         prefs.sanitize_finite();
@@ -1050,6 +1136,8 @@ impl PbrBuddyApp {
         self.theme = prefs.ui.theme;
         self.neutral_surround = prefs.ui.neutral_surround;
         self.layout_mode = prefs.general.layout_mode;
+        self.tools_panel_dock = prefs.general.tools_panel_dock;
+        self.inspector_panel_dock = prefs.general.inspector_panel_dock;
         self.left_dock_width = prefs.general.left_dock_width;
         self.right_dock_width = prefs.general.right_dock_width;
         self.split_ratio = prefs.general.default_split_ratio;
@@ -1107,9 +1195,66 @@ impl PbrBuddyApp {
 
     fn clear_dock_panel_state(ctx: &egui::Context) {
         ctx.data_mut(|d| {
-            d.remove::<egui::panel::PanelState>(egui::Id::new("left_dock"));
-            d.remove::<egui::panel::PanelState>(egui::Id::new("right_dock"));
+            for id in [
+                "left_dock",
+                "right_dock",
+                "tools_dock_right",
+                "inspector_dock_left",
+            ] {
+                d.remove::<egui::panel::PanelState>(egui::Id::new(id));
+            }
         });
+    }
+
+    pub fn set_tools_panel_dock(&mut self, mode: PanelDockMode) {
+        if self.tools_panel_dock != mode {
+            self.tools_panel_dock = mode;
+            self.pending_dock_sync = true;
+            if self.preferences.general.remember_layout {
+                self.preferences.general.tools_panel_dock = mode;
+                self.persist_preferences_if_configured();
+            }
+            self.status_hint = format!("Tools panel dock set to {mode:?}.");
+        }
+    }
+
+    pub fn set_inspector_panel_dock(&mut self, mode: PanelDockMode) {
+        if self.inspector_panel_dock != mode {
+            self.inspector_panel_dock = mode;
+            self.pending_dock_sync = true;
+            if self.preferences.general.remember_layout {
+                self.preferences.general.inspector_panel_dock = mode;
+                self.persist_preferences_if_configured();
+            }
+            self.status_hint = format!("Inspector panel dock set to {mode:?}.");
+        }
+    }
+
+    pub fn swap_side_panels(&mut self) {
+        std::mem::swap(&mut self.tools_panel_dock, &mut self.inspector_panel_dock);
+        self.pending_dock_sync = true;
+        if self.preferences.general.remember_layout {
+            self.preferences.general.tools_panel_dock = self.tools_panel_dock;
+            self.preferences.general.inspector_panel_dock = self.inspector_panel_dock;
+            self.persist_preferences_if_configured();
+        }
+        self.status_hint = "Swapped side panel dock positions.".to_string();
+    }
+
+    pub fn reset_dock_layout(&mut self) {
+        self.tools_panel_dock = PanelDockMode::DockLeft;
+        self.inspector_panel_dock = PanelDockMode::DockRight;
+        self.left_dock_width = 220.0;
+        self.right_dock_width = 336.0;
+        self.pending_dock_sync = true;
+        if self.preferences.general.remember_layout {
+            self.preferences.general.tools_panel_dock = self.tools_panel_dock;
+            self.preferences.general.inspector_panel_dock = self.inspector_panel_dock;
+            self.preferences.general.left_dock_width = self.left_dock_width;
+            self.preferences.general.right_dock_width = self.right_dock_width;
+            self.persist_preferences_if_configured();
+        }
+        self.status_hint = "Side panel docks and widths reset to defaults.".to_string();
     }
 
     fn apply_ui_scale_if_needed(&mut self, ctx: &egui::Context) {
@@ -1196,6 +1341,15 @@ impl PbrBuddyApp {
         self.cpu_3d_rasterize_count
     }
 
+    fn effective_3d_bg_rgb(&self) -> [u8; 3] {
+        if self.viewport.env_preset == EnvironmentPreset::GodotDefaultSky {
+            let surround = viewport_surround_color(self.theme, self.neutral_surround);
+            [surround.r(), surround.g(), surround.b()]
+        } else {
+            self.viewport.env_preset.spec().default_bg_rgb
+        }
+    }
+
     pub fn gl_draw_params(&self) -> GlDrawParams {
         let metrics = if self.last_layout_report.well_3d_rect.width() > 0.0
             && self.last_layout_report.well_3d_rect.height() > 0.0
@@ -1206,8 +1360,7 @@ impl PbrBuddyApp {
                 .last_metrics()
                 .unwrap_or(self.last_layout_report.viewport_3d_metrics)
         };
-        let surround = viewport_surround_color(self.theme, self.neutral_surround);
-        let bg = [surround.r(), surround.g(), surround.b()];
+        let bg = self.effective_3d_bg_rgb();
         build_gl_draw_params_ex(&self.meshes, &self.viewport, &self.viewport_options, metrics, bg)
     }
 
@@ -1465,13 +1618,14 @@ impl PbrBuddyApp {
                 maps.diffuse = diff;
                 apply_channel_mask_neutral(maps, &self.material_channels);
             } else {
-                derive_pbr_maps_into(
+                derive_pbr_maps_with_rules_into(
                     &diff,
                     maps.width,
                     maps.height,
                     &self.channel_params,
                     &self.pbr_options,
                     &self.material_channels,
+                    &self.color_mask_rules,
                     maps,
                 );
             }
@@ -1521,10 +1675,15 @@ impl PbrBuddyApp {
             selected_index: self.layers.selected_index,
             next_id: self.layers.next_id,
         };
-        let mut maps = proxy_stack.composite_ex(
+        let mut cache = CompositeCache::new();
+        let mut maps = PbrMaps::neutral(0, 0);
+        proxy_stack.composite_with_cache_with_rules_into(
             &self.channel_params,
             &self.pbr_options,
             &self.material_channels,
+            &self.color_mask_rules,
+            &mut cache,
+            &mut maps,
         );
         self.apply_global_filters_to_maps(&mut maps);
         maps
@@ -1551,10 +1710,11 @@ impl PbrBuddyApp {
         let ext_or_retro = self.extended_filters_active() || self.retro_filters_active();
         if !ext_or_retro {
             if let Some(rect) = self.dirty_maps_rect {
-                let updated = self.layers.composite_rect_into(
+                let updated = self.layers.composite_rect_with_rules_into(
                     &self.channel_params,
                     &self.pbr_options,
                     &self.material_channels,
+                    &self.color_mask_rules,
                     rect,
                     &mut self.composite_cache,
                     &mut self.cached_maps,
@@ -1573,10 +1733,11 @@ impl PbrBuddyApp {
                     }
                 }
             } else {
-                self.layers.composite_with_cache_into(
+                self.layers.composite_with_cache_with_rules_into(
                     &self.channel_params,
                     &self.pbr_options,
                     &self.material_channels,
+                    &self.color_mask_rules,
                     &mut self.composite_cache,
                     &mut self.cached_maps,
                 );
@@ -1584,10 +1745,11 @@ impl PbrBuddyApp {
                 self.dirty_3d_rect = None;
             }
         } else {
-            self.layers.composite_with_cache_into(
+            self.layers.composite_with_cache_with_rules_into(
                 &self.channel_params,
                 &self.pbr_options,
                 &self.material_channels,
+                &self.color_mask_rules,
                 &mut self.composite_cache,
                 &mut self.cached_maps,
             );
@@ -1724,6 +1886,21 @@ impl PbrBuddyApp {
         self.history.clear();
         self.composite_cache.invalidate();
         self.locked_alpha_layer_ids.clear();
+        self.color_mask_rules.clear();
+        self.picking_rule_color_idx = None;
+        self.last_project_export_dir = None;
+        self.last_export_target = None;
+        self.export_ui.export_dir.clear();
+        self.export_ui.last_export_target = None;
+        self.watched_base_image = None;
+        self.watch_base_image_enabled = false;
+        self.last_watched_meta = None;
+        self.selection_2d = None;
+        self.selection_drag_start = None;
+        self.clone_source = None;
+        self.clone_stroke_offset = None;
+        self.clone_source_snapshot = None;
+        self.clone_picking = false;
         self.channel_params = ChannelParams {
             seamless: self.preferences.general.default_seamless,
             ..ChannelParams::default()
@@ -1782,6 +1959,7 @@ impl PbrBuddyApp {
         self.viewport = proj.viewport;
         self.tablet = proj.tablet;
         self.controls = proj.controls;
+        self.controls.fill_missing_defaults();
         self.theme = proj.theme;
         self.neutral_surround = proj.neutral_surround;
         self.palette_library = proj.palette_library;
@@ -1790,6 +1968,29 @@ impl PbrBuddyApp {
         self.extended_filters = proj.extended_filters;
         self.export_options = proj.export_options;
         self.locked_alpha_layer_ids = proj.locked_alpha_layer_ids;
+        self.color_mask_rules = proj.color_mask_rules;
+        self.picking_rule_color_idx = None;
+        self.last_project_export_dir = proj.last_export_dir.clone();
+        self.last_export_target = proj.last_export_target;
+        self.export_ui.last_export_target = proj.last_export_target;
+        if let Some(ref dir) = proj.last_export_dir {
+            self.export_ui.set_export_dir(dir);
+        } else {
+            self.export_ui.export_dir.clear();
+        }
+        self.sync_export_ui_pack_template();
+        self.watched_base_image = proj.watched_base_image;
+        self.watch_base_image_enabled = proj.watch_base_image_enabled;
+        self.last_watched_meta = self
+            .watched_base_image
+            .as_deref()
+            .and_then(Self::read_file_meta);
+        self.selection_2d = None;
+        self.selection_drag_start = None;
+        self.clone_source = None;
+        self.clone_stroke_offset = None;
+        self.clone_source_snapshot = None;
+        self.clone_picking = false;
         self.sync_dither_palette_from_library();
         self.seamless_paint = self.channel_params.seamless;
         if self.custom_mesh_name.is_none() {
@@ -1913,6 +2114,11 @@ impl PbrBuddyApp {
             extended_filters: self.extended_filters.clone(),
             export_options: self.export_options.clone(),
             locked_alpha_layer_ids: self.locked_alpha_layer_ids.clone(),
+            color_mask_rules: self.color_mask_rules.clone(),
+            last_export_dir: self.last_project_export_dir.clone(),
+            last_export_target: self.last_export_target,
+            watched_base_image: self.watched_base_image.clone(),
+            watch_base_image_enabled: self.watch_base_image_enabled,
         }
     }
 
@@ -1967,6 +2173,8 @@ impl PbrBuddyApp {
             self.resize_target_w = w;
             self.resize_target_h = h;
         }
+        self.watched_base_image = Some(path.to_path_buf());
+        self.last_watched_meta = Self::read_file_meta(path);
         self.sync_selection_after_layer_change();
         self.mark_project_dirty();
         self.mark_maps_dirty();
@@ -2108,8 +2316,45 @@ impl PbrBuddyApp {
 
     pub fn handle_dialog_result(&mut self, res: DialogResult, ctx: Option<&egui::Context>) {
         match res.purpose.clone() {
-            DialogPurpose::ExportFolder(_) | DialogPurpose::ExportGlbSaveAs => {
+            DialogPurpose::ExportFolder(target_kind) => {
                 self.recompute_maps_full_now();
+                self.export_ui.sync_pack_template(&mut self.export_options);
+                let snapshot = self.build_project_snapshot();
+                let include_pbrb = self.preferences.export.include_pbrb_in_pack;
+                let o = self.export_ui.handle_dialog_result(
+                    res,
+                    &self.export_asset_name,
+                    &self.cached_maps,
+                    &self.channel_params,
+                    &self.meshes,
+                    self.export_format,
+                    self.viewport.nearest_filter,
+                    &self.godot_res_prefix,
+                    &self.material_channels,
+                    &self.export_options,
+                    if include_pbrb { Some(&snapshot) } else { None },
+                );
+                if let Some(dir) = o.export_dir_changed {
+                    self.last_project_export_dir = Some(dir.clone());
+                    self.last_export_target = Some(target_kind);
+                    self.export_ui.last_export_target = Some(target_kind);
+                    self.mark_project_dirty();
+                    self.preferences.export.last_export_dir = Some(dir);
+                    self.persist_preferences_if_configured();
+                }
+                if o.export_report.is_some() {
+                    if let Some(t) = self.export_ui.last_export_target {
+                        self.last_export_target = Some(t);
+                    }
+                    self.mark_project_dirty();
+                }
+                if let Some(msg) = o.status_message {
+                    self.status_hint = msg;
+                }
+            }
+            DialogPurpose::ExportGlbSaveAs => {
+                self.recompute_maps_full_now();
+                self.export_ui.sync_pack_template(&mut self.export_options);
                 let snapshot = self.build_project_snapshot();
                 let include_pbrb = self.preferences.export.include_pbrb_in_pack;
                 let o = self.export_ui.handle_dialog_result(
@@ -2131,6 +2376,49 @@ impl PbrBuddyApp {
                 }
                 if let Some(msg) = o.status_message {
                     self.status_hint = msg;
+                }
+            }
+            DialogPurpose::BatchConvertInput => {
+                let is_ok_dir = matches!(&res.outcome, Ok(Some(_)));
+                let _ = self.export_ui.handle_dialog_result(
+                    res,
+                    &self.export_asset_name,
+                    &self.cached_maps,
+                    &self.channel_params,
+                    &self.meshes,
+                    self.export_format,
+                    self.viewport.nearest_filter,
+                    &self.godot_res_prefix,
+                    &self.material_channels,
+                    &self.export_options,
+                    None,
+                );
+                if is_ok_dir {
+                    if let Some(ref d) = self.export_ui.batch_input_dir {
+                        self.status_hint = format!("Batch input folder set to '{}'.", d.display());
+                    }
+                }
+            }
+            DialogPurpose::BatchConvertOutput => {
+                let is_ok_dir = matches!(&res.outcome, Ok(Some(_)));
+                let _ = self.export_ui.handle_dialog_result(
+                    res,
+                    &self.export_asset_name,
+                    &self.cached_maps,
+                    &self.channel_params,
+                    &self.meshes,
+                    self.export_format,
+                    self.viewport.nearest_filter,
+                    &self.godot_res_prefix,
+                    &self.material_channels,
+                    &self.export_options,
+                    None,
+                );
+                if is_ok_dir {
+                    if let Some(ref d) = self.export_ui.batch_output_dir {
+                        self.status_hint =
+                            format!("Batch output folder set to '{}'.", d.display());
+                    }
                 }
             }
             DialogPurpose::ImportPalette | DialogPurpose::ExportPalette(_) => {
@@ -2195,12 +2483,1150 @@ impl PbrBuddyApp {
                 Ok(None) => self.status_hint = "Alpha import cancelled.".to_string(),
                 Err(e) => self.status_hint = format!("Alpha dialog error: {e}"),
             },
+            DialogPurpose::SaveScreenshot3D => match res.outcome {
+                Ok(Some(path)) => {
+                    let (w, h, rgba) = self
+                        .captured_screenshot_rgba
+                        .take()
+                        .unwrap_or_else(|| self.capture_software_screenshot_rgba());
+                    match crate::renderer3d::encode_and_save_rgba(&path, &rgba, w, h) {
+                        Ok(()) => {
+                            self.status_hint = format!(
+                                "Saved 3D screenshot ({w}x{h}) to '{}'.",
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("Screenshot save error: {e}");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.captured_screenshot_rgba = None;
+                    self.status_hint = "3D screenshot save cancelled.".to_string();
+                }
+                Err(e) => {
+                    self.captured_screenshot_rgba = None;
+                    self.status_hint = format!("Screenshot dialog error: {e}");
+                }
+            },
+            DialogPurpose::SaveMaterialPreset => match res.outcome {
+                Ok(Some(path)) => {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Custom Preset")
+                        .to_string();
+                    let preset = self.build_current_material_preset(name.clone());
+                    match save_material_preset_to_path(&preset, &path) {
+                        Ok(()) => {
+                            self.refresh_available_presets();
+                            if let Some(idx) = self
+                                .available_presets
+                                .iter()
+                                .position(|p| !p.builtin && p.name == preset.name)
+                            {
+                                self.pbr_rules_ui.selected_preset_idx = idx;
+                            }
+                            self.status_hint =
+                                format!("Saved material preset '{name}' to '{}'.", path.display());
+                        }
+                        Err(e) => {
+                            self.status_hint = format!("Save preset error: {e}");
+                        }
+                    }
+                }
+                Ok(None) => self.status_hint = "Save material preset cancelled.".to_string(),
+                Err(e) => self.status_hint = format!("Save preset dialog error: {e}"),
+            },
+            DialogPurpose::LoadMaterialPreset => match res.outcome {
+                Ok(Some(path)) => match load_material_preset_from_path(&path) {
+                    Ok(preset) => {
+                        self.apply_material_preset(&preset);
+                        if let Some(idx) = self
+                            .available_presets
+                            .iter()
+                            .position(|p| p.name == preset.name)
+                        {
+                            self.pbr_rules_ui.selected_preset_idx = idx;
+                        } else {
+                            self.available_presets.push(preset);
+                            self.pbr_rules_ui.selected_preset_idx =
+                                self.available_presets.len() - 1;
+                        }
+                    }
+                    Err(e) => {
+                        self.status_hint = format!("Load preset error: {e}");
+                    }
+                },
+                Ok(None) => self.status_hint = "Load material preset cancelled.".to_string(),
+                Err(e) => self.status_hint = format!("Load preset dialog error: {e}"),
+            },
         }
     }
 
     pub fn poll_dialogs(&mut self, ctx: &egui::Context) {
         while let Some(res) = self.dialog_runner.poll() {
             self.handle_dialog_result(res, Some(ctx));
+        }
+    }
+
+    fn load_all_presets() -> Vec<MaterialPreset> {
+        let mut presets = builtin_material_presets();
+        presets.extend(load_user_presets_from_dir(&presets_dir()));
+        presets
+    }
+
+    pub fn refresh_available_presets(&mut self) {
+        self.available_presets = Self::load_all_presets();
+    }
+
+    fn read_file_meta(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok(), meta.len()))
+    }
+
+    fn sync_export_ui_pack_template(&mut self) {
+        match &self.export_options.pack_template {
+            None => {
+                self.export_ui.pack_template_mode = 0;
+            }
+            Some(tpl) => {
+                let builtins = crate::export_templates::builtin_channel_pack_templates();
+                if let Some(idx) = builtins.iter().position(|b| b == tpl) {
+                    self.export_ui.pack_template_mode = idx + 1;
+                } else {
+                    self.export_ui.pack_template_mode = 5;
+                    self.export_ui.custom_pack_template = tpl.clone();
+                }
+            }
+        }
+    }
+
+    pub fn build_current_material_preset(&self, name: impl Into<String>) -> MaterialPreset {
+        let mut preset = MaterialPreset {
+            name: name.into(),
+            description: "User-saved material preset.".to_string(),
+            category: "Custom".to_string(),
+            builtin: false,
+            channel_params: self.channel_params.clone(),
+            pbr_options: self.pbr_options.clone(),
+            retro_filters: self.retro_filters.clone(),
+            extended_filters: self.extended_filters.clone(),
+            color_mask_rules: self.color_mask_rules.clone(),
+            channel_mask: self.material_channels,
+        };
+        preset.sanitize_finite();
+        preset
+    }
+
+    pub fn apply_material_preset(&mut self, preset: &MaterialPreset) {
+        let mut p = preset.clone();
+        p.sanitize_finite();
+        self.channel_params = p.channel_params;
+        self.pbr_options = p.pbr_options;
+        self.retro_filters = p.retro_filters;
+        self.extended_filters = p.extended_filters;
+        self.color_mask_rules = p.color_mask_rules;
+        self.material_channels = p.channel_mask;
+        self.seamless_paint = self.channel_params.seamless;
+        self.picking_rule_color_idx = None;
+        self.sync_dither_palette_from_library();
+        self.composite_cache.invalidate();
+        self.mark_project_dirty();
+        self.mark_maps_dirty();
+        self.recompute_maps_full_now();
+        self.status_hint = format!("Applied material preset '{}'.", p.name);
+    }
+
+    fn action_save_material_preset(&mut self, ctx: Option<&egui::Context>) {
+        let dir = presets_dir();
+        let stem = sanitize_asset_name(&self.project_name);
+        self.dialog_runner.spawn(
+            DialogRequest {
+                purpose: DialogPurpose::SaveMaterialPreset,
+                title: "Save Material Preset".to_string(),
+                default_dir: Some(dir),
+                default_name: Some(format!("{stem}_preset.json")),
+                filters: vec![("Material Preset JSON".to_string(), vec!["json".to_string()])],
+                pick_folder: false,
+                save_dialog: true,
+            },
+            ctx,
+        );
+    }
+
+    fn action_load_material_preset(&mut self, ctx: Option<&egui::Context>) {
+        let dir = presets_dir();
+        self.dialog_runner.spawn(
+            DialogRequest {
+                purpose: DialogPurpose::LoadMaterialPreset,
+                title: "Load Material Preset".to_string(),
+                default_dir: Some(dir),
+                default_name: None,
+                filters: vec![("Material Preset JSON".to_string(), vec!["json".to_string()])],
+                pick_folder: false,
+                save_dialog: false,
+            },
+            ctx,
+        );
+    }
+
+    pub fn run_batch_convert_from_ui(&mut self) {
+        let Some(input_dir) = self.export_ui.batch_input_dir.clone() else {
+            self.export_ui.batch_last_report =
+                Some("Select a Batch Input Folder first.".to_string());
+            return;
+        };
+        let Some(output_dir) = self.export_ui.batch_output_dir.clone() else {
+            self.export_ui.batch_last_report =
+                Some("Select a Batch Output Folder first.".to_string());
+            return;
+        };
+        self.export_ui.sync_pack_template(&mut self.export_options);
+        let preset = self
+            .available_presets
+            .get(self.export_ui.batch_preset_idx)
+            .cloned()
+            .unwrap_or_default();
+        let cfg = BatchConvertConfig {
+            input_dir,
+            output_dir,
+            preset,
+            apply_retro_filters: self.export_ui.batch_apply_retro_filters,
+            export_format: self.export_format,
+            export_options: self.export_options.clone(),
+            export_godot_tres: self.export_ui.batch_export_godot_tres,
+            godot_res_prefix: if self.godot_res_prefix.trim().is_empty() {
+                None
+            } else {
+                Some(self.godot_res_prefix.clone())
+            },
+        };
+        match batch_convert_folder(&cfg) {
+            Ok(rep) => {
+                let msg = format!(
+                    "Batch convert: {} processed, {} skipped, {} failed ({} files written).",
+                    rep.processed,
+                    rep.skipped,
+                    rep.failed.len(),
+                    rep.exported_files.len()
+                );
+                self.export_ui.batch_last_report = Some(msg.clone());
+                self.status_hint = msg;
+            }
+            Err(e) => {
+                let msg = format!("Batch convert failed: {e}");
+                self.export_ui.batch_last_report = Some(msg.clone());
+                self.status_hint = msg;
+            }
+        }
+    }
+
+    pub fn quick_re_export(&mut self) {
+        self.quick_re_export_with_ctx(None);
+    }
+
+    pub fn quick_re_export_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        self.recompute_maps_full_now();
+        self.export_ui.sync_pack_template(&mut self.export_options);
+        if let Some(dir) = self.last_project_export_dir.clone() {
+            if dir.exists() && dir.is_dir() {
+                let target = self
+                    .last_export_target
+                    .unwrap_or(ExportTargetKind::TextureSet);
+                let snapshot = if self.preferences.export.include_pbrb_in_pack {
+                    Some(self.build_project_snapshot())
+                } else {
+                    None
+                };
+                self.export_ui.set_export_dir(&dir);
+                match self.export_ui.execute_export(
+                    target,
+                    &dir,
+                    &self.export_asset_name,
+                    &self.cached_maps,
+                    &self.channel_params,
+                    &self.meshes,
+                    self.export_format,
+                    self.viewport.nearest_filter,
+                    &self.godot_res_prefix,
+                    &self.material_channels,
+                    &self.export_options,
+                    snapshot.as_ref(),
+                ) {
+                    Ok(rep) => {
+                        self.last_export_target = Some(target);
+                        self.status_hint = format!(
+                            "Quick re-exported {} file(s) to '{}'.",
+                            rep.written_files.len(),
+                            dir.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_hint = format!("Quick re-export error: {e}");
+                    }
+                }
+                return;
+            }
+        }
+        let target = self
+            .last_export_target
+            .unwrap_or(ExportTargetKind::TextureSet);
+        self.export_ui.pending_export = Some(target);
+        self.dialog_runner.spawn(
+            DialogRequest {
+                purpose: DialogPurpose::ExportFolder(target),
+                title: "Select Export Folder".to_string(),
+                default_dir: self.last_project_export_dir.clone(),
+                default_name: None,
+                filters: Vec::new(),
+                pick_folder: true,
+                save_dialog: false,
+            },
+            ctx,
+        );
+        self.status_hint = "Select an export folder for Quick Re-Export...".to_string();
+    }
+
+    pub fn poll_watched_base_image(&mut self, now: Instant) -> bool {
+        if !self.watch_base_image_enabled || self.watched_base_image.is_none() {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_watch_poll_at) < Duration::from_millis(250) {
+            return false;
+        }
+        self.last_watch_poll_at = now;
+        self.check_watched_base_image_now().unwrap_or(false)
+    }
+
+    pub fn check_watched_base_image_now(&mut self) -> Result<bool, String> {
+        if !self.watch_base_image_enabled {
+            return Ok(false);
+        }
+        let Some(path) = self.watched_base_image.clone() else {
+            return Ok(false);
+        };
+        let Some(cur_meta) = Self::read_file_meta(&path) else {
+            return Ok(false);
+        };
+        if self.last_watched_meta == Some(cur_meta) {
+            return Ok(false);
+        }
+
+        let img = image::open(&path)
+            .map_err(|e| format!("Watched base image decode deferred: {e}"))?;
+        let rgba_img = img.to_rgba8();
+        let (new_w, new_h) = rgba_img.dimensions();
+        if new_w == 0 || new_h == 0 {
+            return Err("Watched base image has zero dimensions".to_string());
+        }
+        let new_rgba = rgba_img.into_raw();
+
+        self.last_watched_meta = Some(cur_meta);
+        self.history.push_snapshot(&self.layers);
+        if self.layers.width != new_w || self.layers.height != new_h {
+            self.layers.resize(new_w, new_h, self.resize_filter);
+            self.resize_target_w = new_w;
+            self.resize_target_h = new_h;
+        }
+        if let Some(base_idx) = self
+            .layers
+            .layers
+            .iter()
+            .position(|l| l.kind == LayerKind::Base)
+        {
+            let layer_id = {
+                let layer = &mut self.layers.layers[base_idx];
+                layer.rgba = new_rgba;
+                notify_layer_mutated(layer);
+                layer.id
+            };
+            self.history.bump_layer_epoch(layer_id);
+        } else {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("base.png")
+                .to_string();
+            self.layers
+                .add_base_layer(name, new_rgba, ChannelMask::all());
+            if let Some(layer) = self.layers.selected_layer() {
+                self.history.bump_layer_epoch(layer.id);
+            }
+        }
+        self.composite_cache.invalidate();
+        self.sync_selection_after_layer_change();
+        self.mark_project_dirty();
+        self.mark_maps_dirty();
+        self.recompute_maps_full_now();
+        self.status_hint = format!(
+            "Reloaded watched base image '{}' ({new_w}x{new_h}).",
+            path.display()
+        );
+        Ok(true)
+    }
+
+    pub fn apply_offset_half_canvas(&mut self, invert: bool) -> bool {
+        if self.layers.width < 2 && self.layers.height < 2 {
+            return false;
+        }
+        self.finish_active_stroke();
+        self.history.push_snapshot(&self.layers);
+        let changed = if invert {
+            self.layers.unoffset_half_canvas()
+        } else {
+            self.layers.offset_half_canvas()
+        };
+        if changed {
+            let ids: Vec<u64> = self.layers.layers.iter().map(|l| l.id).collect();
+            for id in ids {
+                self.history.bump_layer_epoch(id);
+            }
+            self.composite_cache.invalidate();
+            self.mark_project_dirty();
+            self.mark_maps_dirty();
+            self.recompute_maps_full_now();
+            self.status_hint = if invert {
+                "Shifted canvas back (-W/2, -H/2).".to_string()
+            } else {
+                "Offset canvas by (W/2, H/2) for seamless seam editing.".to_string()
+            };
+        }
+        changed
+    }
+
+    pub fn apply_environment_preset(&mut self, preset: EnvironmentPreset) {
+        let spec = preset.spec();
+        self.viewport.env_preset = preset;
+        self.viewport.light_color = spec.default_light_color;
+        self.viewport.light_intensity = spec.default_light_intensity;
+        self.viewport_options.ambient_strength = spec.default_ambient_strength;
+        self.dirty_3d_tex = true;
+        self.mark_project_dirty();
+        self.status_hint = format!("Environment preset: {}.", preset.label());
+    }
+
+    pub fn capture_software_screenshot_rgba(&self) -> (u32, u32, Vec<u8>) {
+        let [lw, lh] = self.last_3d_render_size;
+        let w = if lw > 0 && lh > 0 { lw.max(512) } else { 1024 };
+        let h = if lw > 0 && lh > 0 { lh.max(512) } else { 1024 };
+        let bg = self.effective_3d_bg_rgb();
+        let use_checker = self.viewport_options.uv_checker_overlay;
+        let active_maps = if use_checker {
+            self.uv_checker_maps.as_ref().unwrap_or(&self.cached_maps)
+        } else {
+            self.proxy_maps.as_ref().unwrap_or(&self.cached_maps)
+        };
+        let rgba = crate::renderer3d::render_scene_rgba_ex(
+            &self.meshes,
+            active_maps,
+            &self.viewport,
+            &self.viewport_options,
+            &self.material_channels,
+            w,
+            h,
+            bg,
+        );
+        (w, h, rgba)
+    }
+
+    fn spawn_save_screenshot_dialog(&mut self, ctx: Option<&egui::Context>) {
+        let stem = sanitize_asset_name(&self.export_asset_name);
+        self.dialog_runner.spawn(
+            DialogRequest {
+                purpose: DialogPurpose::SaveScreenshot3D,
+                title: "Save 3D Viewport Screenshot".to_string(),
+                default_dir: self.last_project_export_dir.clone(),
+                default_name: Some(format!("{stem}_3d.png")),
+                filters: vec![
+                    ("PNG Image".to_string(), vec!["png".to_string()]),
+                    ("JPEG Image".to_string(), vec!["jpg".to_string(), "jpeg".to_string()]),
+                    ("BMP Image".to_string(), vec!["bmp".to_string()]),
+                ],
+                pick_folder: false,
+                save_dialog: true,
+            },
+            ctx,
+        );
+    }
+
+    pub fn trigger_screenshot_3d(&mut self, ctx: Option<&egui::Context>) {
+        let hw_visible = self.uses_hardware_3d_path()
+            && self.layout_mode != WorkspaceLayoutMode::Viewport2DOnly
+            && self.last_layout_report.well_3d_rect.width() >= 1.0
+            && self.last_layout_report.well_3d_rect.height() >= 1.0;
+        if hw_visible {
+            self.gl_viewport.request_screenshot();
+            self.pending_screenshot_save = true;
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            self.status_hint = "Capturing 3D viewport screenshot...".to_string();
+        } else {
+            let shot = self.capture_software_screenshot_rgba();
+            self.captured_screenshot_rgba = Some(shot);
+            self.pending_screenshot_save = false;
+            self.spawn_save_screenshot_dialog(ctx);
+        }
+    }
+
+    pub fn clear_selection_2d(&mut self) {
+        self.selection_2d = None;
+        self.selection_drag_start = None;
+    }
+
+    pub fn copy_selection_2d(&mut self) -> bool {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        let Some(sel) = self
+            .selection_2d
+            .or_else(|| SelectionRect::full_canvas(w, h))
+        else {
+            return false;
+        };
+        let clip = if let Some(layer) = self.layers.selected_layer() {
+            if self.edit_mask {
+                if let Some(ref mask) = layer.mask {
+                    copy_mask_selection(mask, w, h, sel)
+                } else {
+                    None
+                }
+            } else if matches!(layer.kind, LayerKind::Base | LayerKind::Paint) {
+                copy_selection(&layer.rgba, w, h, sel)
+            } else {
+                copy_selection(&self.cached_maps.diffuse, w, h, sel)
+            }
+        } else {
+            None
+        };
+        if let Some(c) = clip {
+            let (cw, ch) = (c.width, c.height);
+            self.clipboard_2d = Some(c);
+            self.status_hint = format!("Copied {cw}x{ch} selection.");
+            true
+        } else {
+            self.status_hint = "Nothing to copy from active layer.".to_string();
+            false
+        }
+    }
+
+    pub fn paste_selection_2d(&mut self) -> bool {
+        let Some(clip) = self.clipboard_2d.clone() else {
+            self.status_hint = "Clipboard is empty (Ctrl+C first).".to_string();
+            return false;
+        };
+        let w = self.layers.width;
+        let h = self.layers.height;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let Some((is_mask, layer_idx)) = self.layers.selected_layer().and_then(|l| {
+            if self.edit_mask {
+                l.mask.is_some().then_some((true, self.layers.selected_index))
+            } else if matches!(l.kind, LayerKind::Base | LayerKind::Paint) {
+                Some((false, self.layers.selected_index))
+            } else {
+                None
+            }
+        }) else {
+            self.status_hint = "Select a Base or Paint layer (or Mask) to paste.".to_string();
+            return false;
+        };
+        let (dx, dy) = self
+            .selection_2d
+            .map_or((0i32, 0i32), |s| (s.x as i32, s.y as i32));
+        let target = if is_mask {
+            PatchTarget::Mask
+        } else {
+            PatchTarget::Rgba
+        };
+        self.history.begin_tile_patch(&self.layers, layer_idx, target);
+        if let Some(layer) = self.layers.layers.get(layer_idx) {
+            if self.seamless_paint {
+                self.history.capture_tile_region(layer, 0, 0, w - 1, h - 1);
+            } else {
+                let x0 = dx.clamp(0, w as i32 - 1) as u32;
+                let y0 = dy.clamp(0, h as i32 - 1) as u32;
+                let x1 = (dx + clip.width as i32 - 1).clamp(0, w as i32 - 1) as u32;
+                let y1 = (dy + clip.height as i32 - 1).clamp(0, h as i32 - 1) as u32;
+                if x0 <= x1 && y0 <= y1 {
+                    self.history.capture_tile_region(layer, x0, y0, x1, y1);
+                }
+            }
+        }
+        let lock_alpha = self.is_selected_layer_alpha_locked();
+        let seamless = self.seamless_paint;
+        let (dirty, layer_id) = {
+            let layer = &mut self.layers.layers[layer_idx];
+            let dirty = if is_mask {
+                if let Some(ref mut mask) = layer.mask {
+                    paste_clipboard_into_mask(mask, w, h, &clip, dx, dy, seamless)
+                } else {
+                    None
+                }
+            } else {
+                paste_clipboard_into(&mut layer.rgba, w, h, &clip, dx, dy, seamless, lock_alpha)
+            };
+            if dirty.is_some() {
+                notify_layer_mutated(layer);
+            }
+            (dirty, layer.id)
+        };
+        if let Some(rect) = dirty {
+            self.history.bump_layer_epoch(layer_id);
+            let _ = self.history.commit_tile_patch();
+            self.selection_2d = SelectionRect::from_points_clamped(
+                [dx, dy],
+                [dx + clip.width as i32 - 1, dy + clip.height as i32 - 1],
+                w,
+                h,
+            );
+            self.mark_project_dirty();
+            self.mark_maps_dirty_rect(rect);
+            self.status_hint = format!("Pasted {}x{} selection.", clip.width, clip.height);
+            true
+        } else {
+            self.history.discard_tile_patch();
+            false
+        }
+    }
+
+    pub fn nudge_selection_2d(&mut self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let Some(sel) = self.selection_2d else {
+            return false;
+        };
+        let w = self.layers.width;
+        let h = self.layers.height;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let Some((is_mask, layer_idx)) = self.layers.selected_layer().and_then(|l| {
+            if self.edit_mask {
+                l.mask.is_some().then_some((true, self.layers.selected_index))
+            } else if matches!(l.kind, LayerKind::Base | LayerKind::Paint) {
+                Some((false, self.layers.selected_index))
+            } else {
+                None
+            }
+        }) else {
+            self.status_hint = "Select a Base or Paint layer (or Mask) to nudge.".to_string();
+            return false;
+        };
+        let target = if is_mask {
+            PatchTarget::Mask
+        } else {
+            PatchTarget::Rgba
+        };
+        self.history.begin_tile_patch(&self.layers, layer_idx, target);
+        if let Some(layer) = self.layers.layers.get(layer_idx) {
+            self.history.capture_tile_region(layer, 0, 0, w - 1, h - 1);
+        }
+        let seamless = self.seamless_paint;
+        let (updated_sel, dirty, layer_id) = {
+            let layer = &mut self.layers.layers[layer_idx];
+            let (u, d) = if is_mask {
+                if let Some(ref mut mask) = layer.mask {
+                    nudge_mask_pixels(mask, w, h, sel, dx, dy, seamless)
+                } else {
+                    (Some(sel), None)
+                }
+            } else {
+                nudge_selection_pixels(&mut layer.rgba, w, h, sel, dx, dy, seamless)
+            };
+            if d.is_some() {
+                notify_layer_mutated(layer);
+            }
+            (u, d, layer.id)
+        };
+        if let Some(rect) = dirty {
+            self.history.bump_layer_epoch(layer_id);
+            let _ = self.history.commit_tile_patch();
+            self.selection_2d = updated_sel;
+            self.mark_project_dirty();
+            self.mark_maps_dirty_rect(rect);
+            self.status_hint = format!("Nudged selection by ({dx}, {dy}).");
+            true
+        } else {
+            self.history.discard_tile_patch();
+            false
+        }
+    }
+
+    fn flip_selection_or_layer(&mut self, horizontal: bool) -> bool {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        let Some(region) = self
+            .selection_2d
+            .or_else(|| SelectionRect::full_canvas(w, h))
+        else {
+            return false;
+        };
+        let Some((is_mask, layer_idx)) = self.layers.selected_layer().and_then(|l| {
+            if self.edit_mask {
+                l.mask.is_some().then_some((true, self.layers.selected_index))
+            } else if matches!(l.kind, LayerKind::Base | LayerKind::Paint) {
+                Some((false, self.layers.selected_index))
+            } else {
+                None
+            }
+        }) else {
+            self.status_hint = "Select a Base or Paint layer (or Mask) to flip.".to_string();
+            return false;
+        };
+        let target = if is_mask {
+            PatchTarget::Mask
+        } else {
+            PatchTarget::Rgba
+        };
+        self.history.begin_tile_patch(&self.layers, layer_idx, target);
+        if let Some(layer) = self.layers.layers.get(layer_idx) {
+            if let Some(r) = region.clamped_to_canvas(w, h) {
+                self.history
+                    .capture_tile_region(layer, r.x, r.y, r.x + r.w - 1, r.y + r.h - 1);
+            }
+        }
+        let (dirty, layer_id) = {
+            let layer = &mut self.layers.layers[layer_idx];
+            let d = if is_mask {
+                if let Some(ref mut mask) = layer.mask {
+                    if horizontal {
+                        flip_mask_horizontal(mask, w, h, region)
+                    } else {
+                        flip_mask_vertical(mask, w, h, region)
+                    }
+                } else {
+                    None
+                }
+            } else if horizontal {
+                flip_region_horizontal(&mut layer.rgba, w, h, region)
+            } else {
+                flip_region_vertical(&mut layer.rgba, w, h, region)
+            };
+            if d.is_some() {
+                notify_layer_mutated(layer);
+            }
+            (d, layer.id)
+        };
+        if let Some(rect) = dirty {
+            self.history.bump_layer_epoch(layer_id);
+            let _ = self.history.commit_tile_patch();
+            self.mark_project_dirty();
+            self.mark_maps_dirty_rect(rect);
+            self.status_hint = if horizontal {
+                "Flipped horizontally.".to_string()
+            } else {
+                "Flipped vertically.".to_string()
+            };
+            true
+        } else {
+            self.history.discard_tile_patch();
+            false
+        }
+    }
+
+    pub fn flip_selection_or_layer_horizontal(&mut self) -> bool {
+        self.flip_selection_or_layer(true)
+    }
+
+    pub fn flip_selection_or_layer_vertical(&mut self) -> bool {
+        self.flip_selection_or_layer(false)
+    }
+
+    pub fn rotate_selection_or_layer_90(&mut self, cw: bool) -> bool {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        let Some(region) = self
+            .selection_2d
+            .or_else(|| SelectionRect::full_canvas(w, h))
+        else {
+            return false;
+        };
+        let Some((is_mask, layer_idx)) = self.layers.selected_layer().and_then(|l| {
+            if self.edit_mask {
+                l.mask.is_some().then_some((true, self.layers.selected_index))
+            } else if matches!(l.kind, LayerKind::Base | LayerKind::Paint) {
+                Some((false, self.layers.selected_index))
+            } else {
+                None
+            }
+        }) else {
+            self.status_hint = "Select a Base or Paint layer (or Mask) to rotate.".to_string();
+            return false;
+        };
+        let target = if is_mask {
+            PatchTarget::Mask
+        } else {
+            PatchTarget::Rgba
+        };
+        self.history.begin_tile_patch(&self.layers, layer_idx, target);
+        if let Some(layer) = self.layers.layers.get(layer_idx) {
+            self.history.capture_tile_region(layer, 0, 0, w - 1, h - 1);
+        }
+        let (new_rect, dirty, layer_id) = {
+            let layer = &mut self.layers.layers[layer_idx];
+            let (nr, d) = if is_mask {
+                if let Some(ref mut mask) = layer.mask {
+                    if cw {
+                        rotate_mask_90_cw(mask, w, h, region)
+                    } else {
+                        rotate_mask_90_ccw(mask, w, h, region)
+                    }
+                } else {
+                    (region, None)
+                }
+            } else if cw {
+                rotate_region_90_cw(&mut layer.rgba, w, h, region)
+            } else {
+                rotate_region_90_ccw(&mut layer.rgba, w, h, region)
+            };
+            if d.is_some() {
+                notify_layer_mutated(layer);
+            }
+            (nr, d, layer.id)
+        };
+        if let Some(rect) = dirty {
+            self.history.bump_layer_epoch(layer_id);
+            let _ = self.history.commit_tile_patch();
+            if self.selection_2d.is_some() {
+                self.selection_2d = Some(new_rect);
+            }
+            self.mark_project_dirty();
+            self.mark_maps_dirty_rect(rect);
+            self.status_hint = if cw {
+                "Rotated 90° CW.".to_string()
+            } else {
+                "Rotated 90° CCW.".to_string()
+            };
+            true
+        } else {
+            self.history.discard_tile_patch();
+            false
+        }
+    }
+
+    pub fn extract_palette_from_canvas(&mut self, count: usize) -> Option<usize> {
+        let rgba = if !self.cached_maps.diffuse.is_empty() {
+            self.cached_maps.diffuse.clone()
+        } else if let Some(l) = self.layers.selected_layer() {
+            l.rgba.clone()
+        } else {
+            return None;
+        };
+        if rgba.is_empty() {
+            return None;
+        }
+        let name = format!("Extracted ({count} colors)");
+        let idx = self
+            .palette_library
+            .extract_and_add_palette(name, &rgba, count);
+        let pal_name = self.palette_library.palettes[idx].name.clone();
+        let actual_count = self.palette_library.palettes[idx].colors.len();
+        self.palette_ui.selected_swatch = None;
+        self.palette_ui.rename_active = false;
+        self.mark_project_dirty();
+        if self.extended_filters.use_active_palette_for_dither
+            || self.extended_filters.dither_palette_id.is_some()
+        {
+            self.sync_dither_palette_from_library();
+            self.mark_maps_dirty();
+        }
+        self.status_hint = format!("Extracted palette '{pal_name}' ({actual_count} colors).");
+        Some(idx)
+    }
+
+    pub fn paint_3d_stroke_screen_segment(
+        &mut self,
+        p0: [f32; 2],
+        p1: [f32; 2],
+        viewport_rect: [f32; 4],
+        raw_pressure: f32,
+    ) -> Option<[u32; 4]> {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        if w == 0 || h == 0 || viewport_rect[2] <= 0.0 || viewport_rect[3] <= 0.0 {
+            return None;
+        }
+        let tool = self.active_tool;
+        let is_mask = self.edit_mask || tool == BrushTool::Mask;
+        let layer_idx = self.layers.selected_index;
+        let can_paint = self.layers.layers.get(layer_idx).is_some_and(|l| {
+            if is_mask {
+                l.mask.is_some()
+            } else {
+                matches!(l.kind, LayerKind::Base | LayerKind::Paint)
+            }
+        });
+        if !can_paint {
+            return None;
+        }
+
+        let aspect = (viewport_rect[2] / viewport_rect[3].max(1.0)).max(1e-4);
+        let double_sided = self
+            .meshes
+            .iter()
+            .all(crate::gl_viewport::is_mesh_double_sided);
+        let eff_size = self.tablet.effective_size(self.brush_size, raw_pressure);
+        let eff_opacity = self.tablet.effective_opacity(self.brush_opacity, raw_pressure);
+        if eff_opacity <= 0.0 {
+            return None;
+        }
+        let hardness = self.brush_options.hardness.clamp(0.05, 1.0);
+        let lock_alpha = self.is_selected_layer_alpha_locked();
+        let fg = self.paint_material.color;
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        let steps = (dist / 2.0).ceil().clamp(1.0, 64.0) as usize;
+
+        let mut all_samples: Vec<SeamTexelSample> = Vec::new();
+        for s in 0..=steps {
+            let t = if steps == 0 {
+                0.0
+            } else {
+                s as f32 / steps as f32
+            };
+            let sp = [p0[0] + dx * t, p0[1] + dy * t];
+            let Some((origin, dir)) =
+                screen_point_to_ray(sp, viewport_rect, &self.viewport.camera, aspect)
+            else {
+                continue;
+            };
+            let Some(hit) =
+                raycast_scene_ex(origin, dir, &self.meshes, self.viewport.tiling, double_sided)
+            else {
+                continue;
+            };
+            let world_radius = compute_hit_world_radius(
+                &self.meshes[hit.mesh_index],
+                hit.tri_index,
+                eff_size,
+                w,
+                h,
+                self.viewport.tiling,
+            );
+            let mut seam_samples = collect_3d_seam_texels(
+                &self.meshes,
+                &hit,
+                world_radius,
+                w,
+                h,
+                self.viewport.tiling,
+            );
+            if seam_samples.is_empty() {
+                let px = ((hit.uv[0] * w as f32).floor() as i32).rem_euclid(w as i32) as u32;
+                let py = ((hit.uv[1] * h as f32).floor() as i32).rem_euclid(h as i32) as u32;
+                seam_samples.push(SeamTexelSample {
+                    px,
+                    py,
+                    norm_dist: 0.0,
+                });
+            }
+            all_samples.extend(seam_samples);
+        }
+
+        if all_samples.is_empty() {
+            return None;
+        }
+
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut mutated = false;
+        let expected_mask = (w as usize) * (h as usize);
+        let expected_rgba = expected_mask * 4;
+
+        let layer_id = {
+            let layer = &self.layers.layers[layer_idx];
+            for sample in &all_samples {
+                if sample.px < w && sample.py < h {
+                    self.history
+                        .capture_tile_region(layer, sample.px, sample.py, sample.px, sample.py);
+                }
+            }
+            layer.id
+        };
+
+        let layer = &mut self.layers.layers[layer_idx];
+        if !is_mask && layer.rgba.len() < expected_rgba {
+            layer.rgba.resize(expected_rgba, 0);
+        }
+        if is_mask {
+            if let Some(ref mut mask) = layer.mask {
+                if mask.len() < expected_mask {
+                    mask.resize(expected_mask, 255);
+                }
+            }
+        }
+
+        for sample in all_samples {
+            if sample.px >= w || sample.py >= h {
+                continue;
+            }
+            let wt = if tool == BrushTool::PixelHard || hardness >= 0.999 {
+                1.0
+            } else {
+                let d = sample.norm_dist.clamp(0.0, 1.0);
+                let exp = 1.0 + 2.0 * (1.0 - hardness);
+                let floor = 0.15 * hardness;
+                (1.0 - d).clamp(0.0, 1.0).powf(exp).max(floor)
+            };
+            let a = (eff_opacity * wt).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+
+            if is_mask {
+                if let Some(ref mut mask) = layer.mask {
+                    let idx = (sample.py as usize) * (w as usize) + (sample.px as usize);
+                    let target_val = if tool == BrushTool::Eraser {
+                        0.0
+                    } else {
+                        0.299 * fg[0] as f32 + 0.587 * fg[1] as f32 + 0.114 * fg[2] as f32
+                    };
+                    let cur = mask[idx] as f32;
+                    mask[idx] = (cur + (target_val - cur) * a).clamp(0.0, 255.0).round() as u8;
+                    min_x = min_x.min(sample.px);
+                    min_y = min_y.min(sample.py);
+                    max_x = max_x.max(sample.px);
+                    max_y = max_y.max(sample.py);
+                    mutated = true;
+                }
+            } else {
+                let p = ((sample.py as usize) * (w as usize) + (sample.px as usize)) * 4;
+                if tool == BrushTool::Eraser {
+                    if !lock_alpha {
+                        let dst_a = layer.rgba[p + 3] as f32;
+                        layer.rgba[p + 3] = (dst_a * (1.0 - a)).clamp(0.0, 255.0).round() as u8;
+                        min_x = min_x.min(sample.px);
+                        min_y = min_y.min(sample.py);
+                        max_x = max_x.max(sample.px);
+                        max_y = max_y.max(sample.py);
+                        mutated = true;
+                    }
+                } else {
+                    let src_a = ((fg[3] as f32 / 255.0) * a).clamp(0.0, 1.0);
+                    if src_a > 0.0 {
+                        let sr = fg[0] as f32 / 255.0;
+                        let sg = fg[1] as f32 / 255.0;
+                        let sb = fg[2] as f32 / 255.0;
+                        if lock_alpha {
+                            if layer.rgba[p + 3] > 0 {
+                                let dr = layer.rgba[p] as f32 / 255.0;
+                                let dg = layer.rgba[p + 1] as f32 / 255.0;
+                                let db = layer.rgba[p + 2] as f32 / 255.0;
+                                layer.rgba[p] = ((dr + (sr - dr) * src_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                layer.rgba[p + 1] = ((dg + (sg - dg) * src_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                layer.rgba[p + 2] = ((db + (sb - db) * src_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                min_x = min_x.min(sample.px);
+                                min_y = min_y.min(sample.py);
+                                max_x = max_x.max(sample.px);
+                                max_y = max_y.max(sample.py);
+                                mutated = true;
+                            }
+                        } else {
+                            let da = layer.rgba[p + 3] as f32 / 255.0;
+                            let out_a = src_a + da * (1.0 - src_a);
+                            if out_a > 1e-6 {
+                                let dr = layer.rgba[p] as f32 / 255.0;
+                                let dg = layer.rgba[p + 1] as f32 / 255.0;
+                                let db = layer.rgba[p + 2] as f32 / 255.0;
+                                let inv = 1.0 - src_a;
+                                let or = (sr * src_a + dr * da * inv) / out_a;
+                                let og = (sg * src_a + dg * da * inv) / out_a;
+                                let ob = (sb * src_a + db * da * inv) / out_a;
+                                layer.rgba[p] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                layer.rgba[p + 1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                layer.rgba[p + 2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                layer.rgba[p + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                min_x = min_x.min(sample.px);
+                                min_y = min_y.min(sample.py);
+                                max_x = max_x.max(sample.px);
+                                max_y = max_y.max(sample.py);
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if mutated {
+            notify_layer_mutated(layer);
+            self.history.bump_layer_epoch(layer_id);
+            let rect = [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1];
+            self.mark_project_dirty();
+            self.mark_maps_dirty_rect(rect);
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    fn begin_3d_paint_stroke(&mut self, pos: Pos2, well_rect: Rect, raw_pressure: f32) {
+        self.finish_active_stroke();
+        let tool = self.active_tool;
+        let is_mask = self.edit_mask || tool == BrushTool::Mask;
+        let can_paint = self.layers.selected_layer().is_some_and(|l| {
+            if is_mask {
+                l.mask.is_some()
+            } else {
+                matches!(l.kind, LayerKind::Base | LayerKind::Paint)
+            }
+        });
+        if !can_paint {
+            self.status_hint = if is_mask {
+                "Selected layer has no mask (+Mask in Layers tab first).".to_string()
+            } else {
+                "Select a Base or Paint layer to paint in 3D.".to_string()
+            };
+            return;
+        }
+        let target = if is_mask {
+            PatchTarget::Mask
+        } else {
+            PatchTarget::Rgba
+        };
+        self.history
+            .begin_tile_patch(&self.layers, self.layers.selected_index, target);
+        self.painting_3d_active = true;
+        let p = [pos.x, pos.y];
+        self.last_paint_3d_screen_pos = Some(p);
+        let vr = [
+            well_rect.min.x,
+            well_rect.min.y,
+            well_rect.width(),
+            well_rect.height(),
+        ];
+        let _ = self.paint_3d_stroke_screen_segment(p, p, vr, raw_pressure);
+    }
+
+    fn drag_3d_paint_stroke(&mut self, pos: Pos2, well_rect: Rect, raw_pressure: f32) {
+        if !self.painting_3d_active {
+            return;
+        }
+        let p1 = [pos.x, pos.y];
+        let p0 = self.last_paint_3d_screen_pos.unwrap_or(p1);
+        self.last_paint_3d_screen_pos = Some(p1);
+        let vr = [
+            well_rect.min.x,
+            well_rect.min.y,
+            well_rect.width(),
+            well_rect.height(),
+        ];
+        let _ = self.paint_3d_stroke_screen_segment(p0, p1, vr, raw_pressure);
+    }
+
+    fn finish_3d_paint_stroke(&mut self) {
+        if self.painting_3d_active {
+            self.painting_3d_active = false;
+            self.last_paint_3d_screen_pos = None;
+            let _ = self.history.commit_tile_patch();
         }
     }
 
@@ -2332,13 +3758,19 @@ impl PbrBuddyApp {
             return;
         }
 
-        if ctx.input(|i| i.key_pressed(Key::Escape))
-            && (self.line_rect_start.is_some() || self.line_rect_cur.is_some())
-        {
-            self.line_rect_start = None;
-            self.line_rect_cur = None;
-            self.last_smoothed_pt = None;
-            self.status_hint = "Cancelled Line/Rect preview.".to_string();
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.line_rect_start.is_some() || self.line_rect_cur.is_some() {
+                self.line_rect_start = None;
+                self.line_rect_cur = None;
+                self.last_smoothed_pt = None;
+                self.status_hint = "Cancelled Line/Rect preview.".to_string();
+            } else if self.selection_2d.is_some() {
+                self.clear_selection_2d();
+                self.status_hint = "Cleared 2D selection.".to_string();
+            } else if self.picking_rule_color_idx.is_some() {
+                self.picking_rule_color_idx = None;
+                self.status_hint = "Cancelled color rule pick.".to_string();
+            }
         }
 
         let (pressed_bindings, pointer_hover): (Vec<(KeyBinding, bool)>, Option<Pos2>) =
@@ -2369,8 +3801,38 @@ impl PbrBuddyApp {
                 (out, i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
             });
 
+        let pointer_in_2d = pointer_hover.is_some_and(|p| {
+            let r = self.last_layout_report.well_2d_rect;
+            r.width() > 0.0 && r.height() > 0.0 && r.contains(p)
+        });
+        let arrow_nudge_active = self.selection_2d.is_some()
+            && (self.active_tool == BrushTool::SelectRect || pointer_in_2d);
+
         let fly_active = self.viewport.camera.nav_mode == NavMode::Fly || self.rmb_held_3d;
         for (kb, is_repeat) in pressed_bindings {
+            if !is_repeat && kb == KeyBinding::new(KeyCode::F1) {
+                self.show_overview_modal = !self.show_overview_modal;
+                continue;
+            }
+            if arrow_nudge_active
+                && !kb.ctrl
+                && !kb.alt
+                && matches!(
+                    kb.key,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                )
+            {
+                let step = if kb.shift { 4 } else { 1 };
+                let (dx, dy) = match kb.key {
+                    KeyCode::Left => (-step, 0),
+                    KeyCode::Right => (step, 0),
+                    KeyCode::Up => (0, -step),
+                    KeyCode::Down => (0, step),
+                    _ => (0, 0),
+                };
+                self.nudge_selection_2d(dx, dy);
+            }
+
             for action in self.controls.actions_for_key(kb) {
                 let repeatable = matches!(
                     action,
@@ -2390,6 +3852,17 @@ impl PbrBuddyApp {
                 if is_repeat && !repeatable {
                     continue;
                 }
+                if arrow_nudge_active
+                    && matches!(
+                        action,
+                        ControlAction::LightAzimPlus
+                            | ControlAction::LightAzimMinus
+                            | ControlAction::LightElevPlus
+                            | ControlAction::LightElevMinus
+                    )
+                {
+                    continue;
+                }
                 if fly_active
                     && matches!(
                         action,
@@ -2406,6 +3879,8 @@ impl PbrBuddyApp {
                             | ControlAction::ToolEllipse
                             | ControlAction::ToolSmudge
                             | ControlAction::ToolGradient
+                            | ControlAction::ToolSelectRect
+                            | ControlAction::ToolCloneStamp
                     )
                 {
                     continue;
@@ -2413,6 +3888,20 @@ impl PbrBuddyApp {
                 match action {
                     ControlAction::Undo => self.undo(),
                     ControlAction::Redo => self.redo(),
+                    ControlAction::QuickReExport => self.quick_re_export_with_ctx(Some(ctx)),
+                    ControlAction::CopySelection => {
+                        self.copy_selection_2d();
+                    }
+                    ControlAction::PasteSelection => {
+                        self.paste_selection_2d();
+                    }
+                    ControlAction::ClearSelection => {
+                        self.clear_selection_2d();
+                        self.status_hint = "Cleared 2D selection.".to_string();
+                    }
+                    ControlAction::CaptureScreenshot3D => {
+                        self.trigger_screenshot_3d(Some(ctx));
+                    }
                     ControlAction::SoloFinal => self.set_solo(ChannelId::Final),
                     ControlAction::SoloDiffuse => self.set_solo(ChannelId::Diffuse),
                     ControlAction::SoloHeight => self.set_solo(ChannelId::Height),
@@ -2468,6 +3957,14 @@ impl PbrBuddyApp {
                     ControlAction::ToolGradient => {
                         self.finish_active_stroke();
                         self.active_tool = BrushTool::Gradient;
+                    }
+                    ControlAction::ToolSelectRect => {
+                        self.finish_active_stroke();
+                        self.active_tool = BrushTool::SelectRect;
+                    }
+                    ControlAction::ToolCloneStamp => {
+                        self.finish_active_stroke();
+                        self.active_tool = BrushTool::CloneStamp;
                     }
                     ControlAction::BrushSizeUp => {
                         let s = self.brush_size;
@@ -2780,8 +4277,7 @@ impl PbrBuddyApp {
         {
             return;
         }
-        let surround = viewport_surround_color(self.theme, self.neutral_surround);
-        let bg = [surround.r(), surround.g(), surround.b()];
+        let bg = self.effective_3d_bg_rgb();
         let use_checker = self.viewport_options.uv_checker_overlay;
         if use_checker {
             let _ = self.ensure_uv_checker_maps();
@@ -3086,6 +4582,10 @@ impl PbrBuddyApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                        if ui.button("Quick Re-Export (Ctrl+Shift+E)").clicked() {
+                            self.quick_re_export_with_ctx(Some(ctx));
+                            ui.close_menu();
+                        }
                         if ui.button("Go to Export Tab").clicked() {
                             self.inspector_tab = InspectorTab::Export;
                             ui.close_menu();
@@ -3181,6 +4681,49 @@ impl PbrBuddyApp {
                             self.show_overview_modal = true;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        ui.menu_button("Panels & Docking", |ui| {
+                            ui.label(egui::RichText::new("Tools & Palette").strong());
+                            for (mode, label) in [
+                                (PanelDockMode::DockLeft, "Dock Left"),
+                                (PanelDockMode::DockRight, "Dock Right"),
+                                (PanelDockMode::Floating, "Float Window"),
+                                (PanelDockMode::Hidden, "Hide"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.tools_panel_dock == mode, label)
+                                    .clicked()
+                                {
+                                    self.set_tools_panel_dock(mode);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Inspector").strong());
+                            for (mode, label) in [
+                                (PanelDockMode::DockRight, "Dock Right"),
+                                (PanelDockMode::DockLeft, "Dock Left"),
+                                (PanelDockMode::Floating, "Float Window"),
+                                (PanelDockMode::Hidden, "Hide"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.inspector_panel_dock == mode, label)
+                                    .clicked()
+                                {
+                                    self.set_inspector_panel_dock(mode);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Swap Side Panels").clicked() {
+                                self.swap_side_panels();
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Dock Layout").clicked() {
+                                self.reset_dock_layout();
+                                ui.close_menu();
+                            }
+                        });
                     });
 
                     ui.menu_button("Mesh", |ui| {
@@ -3206,8 +4749,38 @@ impl PbrBuddyApp {
                     });
 
                     ui.menu_button("Help", |ui| {
-                        if ui.button("Overview, Controls & CC0 Attributions").clicked() {
-                            self.show_overview_modal = true;
+                        use crate::ui_help::HelpTopic;
+                        if ui.button("Quick Start Guide (F1)").clicked() {
+                            self.open_help_topic(HelpTopic::QuickStart);
+                            ui.close_menu();
+                        }
+                        if ui.button("PBR & Color-Mask Rules").clicked() {
+                            self.open_help_topic(HelpTopic::PbrAndRules);
+                            ui.close_menu();
+                        }
+                        if ui.button("2D / 3D Painting & Seamless").clicked() {
+                            self.open_help_topic(HelpTopic::PaintingAndSeamless);
+                            ui.close_menu();
+                        }
+                        if ui.button("Retro Filters & Palettes").clicked() {
+                            self.open_help_topic(HelpTopic::RetroAndPalettes);
+                            ui.close_menu();
+                        }
+                        if ui.button("3D Viewport, POM & Lighting").clicked() {
+                            self.open_help_topic(HelpTopic::Viewport3D);
+                            ui.close_menu();
+                        }
+                        if ui.button("Exporting (Godot, Blender, Batch)").clicked() {
+                            self.open_help_topic(HelpTopic::Exporting);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Keyboard Shortcuts & Controls").clicked() {
+                            self.open_help_topic(HelpTopic::Shortcuts);
+                            ui.close_menu();
+                        }
+                        if ui.button("About & CC0 Attributions").clicked() {
+                            self.open_help_topic(HelpTopic::About);
                             ui.close_menu();
                         }
                     });
@@ -3288,10 +4861,10 @@ impl PbrBuddyApp {
                         app.viewport.tiling as i32, app.viewport.tiling as i32
                     );
                     if vgui_button(ui, &tile_lbl, app.viewport.tiling > 1.0, pal).clicked() {
-                        app.viewport.tiling = if app.viewport.tiling >= 3.0 {
+                        app.viewport.tiling = if app.viewport.tiling >= 4.0 {
                             1.0
                         } else {
-                            app.viewport.tiling + 1.0
+                            (app.viewport.tiling.floor() + 1.0).clamp(1.0, 4.0)
                         };
                         app.dirty_3d_tex = true;
                     }
@@ -3306,6 +4879,23 @@ impl PbrBuddyApp {
                     ] {
                         if vgui_button(ui, lbl, app.layout_mode == mode, pal).clicked() {
                             app.set_layout_mode(mode);
+                        }
+                    }
+
+                    if app.tools_panel_dock == PanelDockMode::Hidden {
+                        if vgui_button(ui, "+ Tools", false, pal)
+                            .on_hover_text("Restore Tools & Palette side panel")
+                            .clicked()
+                        {
+                            app.set_tools_panel_dock(PanelDockMode::DockLeft);
+                        }
+                    }
+                    if app.inspector_panel_dock == PanelDockMode::Hidden {
+                        if vgui_button(ui, "+ Inspector", false, pal)
+                            .on_hover_text("Restore Inspector side panel")
+                            .clicked()
+                        {
+                            app.set_inspector_panel_dock(PanelDockMode::DockRight);
                         }
                     }
 
@@ -3358,33 +4948,83 @@ impl PbrBuddyApp {
             });
     }
 
-    fn render_left_dock(
+    fn render_panel_dock_header(
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        title: &str,
+        current_mode: PanelDockMode,
+    ) -> Option<PanelDockMode> {
+        let mut next_mode = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .small()
+                    .strong()
+                    .color(pal.accent),
+            );
+            for (mode, lbl, tip) in [
+                (PanelDockMode::DockLeft, "L", "Dock to left side"),
+                (PanelDockMode::DockRight, "R", "Dock to right side"),
+                (PanelDockMode::Floating, "Float", "Undock into movable window"),
+                (PanelDockMode::Hidden, "×", "Hide panel (restore from View/toolbar)"),
+            ] {
+                if mode == PanelDockMode::Floating && current_mode == PanelDockMode::Floating {
+                    continue;
+                }
+                if vgui_button(ui, lbl, current_mode == mode, pal)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    next_mode = Some(mode);
+                }
+            }
+        });
+        ui.separator();
+        next_mode
+    }
+
+    fn render_docked_panel(
         &mut self,
         ctx: &egui::Context,
         pal: &ThemePalette,
-        left_w: f32,
-        left_min: f32,
-        left_max: f32,
+        is_tools: bool,
+        side_left: bool,
+        dock_id: egui::Id,
+        width: f32,
+        min_w: f32,
+        max_w: f32,
+        reset_panel_state: bool,
     ) -> Rect {
-        let dock_id = egui::Id::new("left_dock");
         let resize_id = dock_id.with("__resize");
-        let is_dragging_before = ctx.read_response(resize_id).is_some_and(|r| r.dragged());
-        if !is_dragging_before || self.pending_dock_sync {
+        if reset_panel_state {
             ctx.data_mut(|d| {
                 d.remove::<egui::panel::PanelState>(dock_id);
             });
         }
 
         let window_w = ctx.screen_rect().width();
-        let range_min = if window_w < 520.0 || left_w < left_min {
+        let range_min = if window_w < 520.0 || width < min_w {
             0.0
         } else {
-            left_min.min(left_w)
+            min_w.min(width)
         };
-        let range_max = left_max.max(left_w);
-        let resp = egui::SidePanel::left(dock_id)
+        let range_max = max_w.max(width);
+        let builder = if side_left {
+            egui::SidePanel::left(dock_id)
+        } else {
+            egui::SidePanel::right(dock_id)
+        };
+        let mut next_dock_mode: Option<PanelDockMode> = None;
+        let current_mode = if is_tools {
+            self.tools_panel_dock
+        } else {
+            self.inspector_panel_dock
+        };
+        let title = if is_tools { "TOOLS" } else { "INSPECTOR" };
+
+        let resp = builder
             .resizable(true)
-            .default_width(left_w)
+            .default_width(width)
             .width_range(range_min..=range_max)
             .frame(vgui_panel_frame(pal, false))
             .show(ctx, |ui| {
@@ -3392,8 +5032,10 @@ impl PbrBuddyApp {
                 ui.set_clip_rect(panel_rect);
                 let inner_max_w = panel_rect.width().max(1.0);
                 let inner_max_h = panel_rect.height().max(1.0);
-                ui.spacing_mut().slider_width = (left_w * 0.34).clamp(24.0, 96.0);
-                ui.spacing_mut().combo_width = (left_w * 0.45).clamp(32.0, 120.0);
+                ui.spacing_mut().slider_width = (inner_max_w * 0.34).clamp(24.0, 96.0);
+                ui.spacing_mut().combo_width = (inner_max_w * 0.45).clamp(32.0, 120.0);
+                next_dock_mode = Self::render_panel_dock_header(ui, pal, title, current_mode);
+                let rem_h = ui.available_height().max(1.0);
                 let bar_vis = if inner_max_w < 24.0 || inner_max_h < 24.0 {
                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden
                 } else {
@@ -3404,9 +5046,133 @@ impl PbrBuddyApp {
                     .min_scrolled_width(0.0)
                     .min_scrolled_height(0.0)
                     .max_width(inner_max_w)
-                    .max_height(inner_max_h)
+                    .max_height(rem_h)
                     .scroll_bar_visibility(bar_vis)
                     .show(ui, |ui| {
+                        if is_tools {
+                            self.render_tools_panel_contents(ui, pal);
+                        } else {
+                            self.render_inspector_panel_contents(ui, pal);
+                        }
+                    });
+            });
+
+        if let Some(mode) = next_dock_mode {
+            if is_tools {
+                self.set_tools_panel_dock(mode);
+            } else {
+                self.set_inspector_panel_dock(mode);
+            }
+        }
+
+        if let Some(r) = ctx.read_response(resize_id) {
+            if r.dragged() || r.drag_stopped() {
+                let actual_w = resp.response.rect.width();
+                if is_tools {
+                    self.left_dock_width = actual_w.clamp(140.0, 560.0);
+                    if self.preferences.general.remember_layout {
+                        self.preferences.general.left_dock_width = self.left_dock_width;
+                    }
+                } else {
+                    self.right_dock_width = actual_w.clamp(180.0, 640.0);
+                    if self.preferences.general.remember_layout {
+                        self.preferences.general.right_dock_width = self.right_dock_width;
+                    }
+                }
+            }
+            if r.drag_stopped() && self.preferences.general.remember_layout {
+                self.persist_preferences_if_configured();
+            }
+        }
+
+        resp.response.rect
+    }
+
+    fn render_floating_panel(&mut self, ctx: &egui::Context, pal: &ThemePalette, is_tools: bool) {
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 24.0).max(200.0);
+        let max_h = (screen.height() - 48.0).max(180.0);
+        let (title, win_id, def_w, def_pos) = if is_tools {
+            (
+                "Tools & Palette (Floating)",
+                egui::Id::new("floating_tools_panel"),
+                self.left_dock_width.clamp(180.0, 520.0).min(max_w),
+                Pos2::new(screen.min.x + 16.0, screen.min.y + 64.0),
+            )
+        } else {
+            (
+                "Inspector (Floating)",
+                egui::Id::new("floating_inspector_panel"),
+                self.right_dock_width.clamp(220.0, 580.0).min(max_w),
+                Pos2::new((screen.max.x - 360.0).max(screen.min.x + 24.0), screen.min.y + 64.0),
+            )
+        };
+
+        let mut next_mode: Option<PanelDockMode> = None;
+        let mut win_open = true;
+        let win_resp = egui::Window::new(title)
+            .id(win_id)
+            .open(&mut win_open)
+            .resizable(true)
+            .movable(true)
+            .collapsible(true)
+            .default_pos(def_pos)
+            .default_size(Vec2::new(def_w, 520.0_f32.min(max_h)))
+            .min_width(180.0_f32.min(max_w))
+            .max_width(max_w)
+            .max_height(max_h)
+            .frame(vgui_panel_frame(pal, false))
+            .show(ctx, |ui| {
+                next_mode = Self::render_panel_dock_header(
+                    ui,
+                    pal,
+                    if is_tools { "TOOLS" } else { "INSPECTOR" },
+                    PanelDockMode::Floating,
+                );
+                let avail_w = ui.available_width().max(120.0);
+                ui.spacing_mut().slider_width = (avail_w * 0.34).clamp(24.0, 96.0);
+                ui.spacing_mut().combo_width = (avail_w * 0.45).clamp(32.0, 120.0);
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if is_tools {
+                            self.render_tools_panel_contents(ui, pal);
+                        } else {
+                            self.render_inspector_panel_contents(ui, pal);
+                        }
+                    });
+            });
+
+        if !win_open {
+            next_mode = Some(PanelDockMode::Hidden);
+        }
+        if let Some(mode) = next_mode {
+            if is_tools {
+                self.set_tools_panel_dock(mode);
+            } else {
+                self.set_inspector_panel_dock(mode);
+            }
+        } else if let Some(inner) = win_resp {
+            if inner.response.dragged() || inner.response.drag_stopped() {
+                let w = inner.response.rect.width();
+                if is_tools {
+                    self.left_dock_width = w.clamp(140.0, 560.0);
+                    if self.preferences.general.remember_layout {
+                        self.preferences.general.left_dock_width = self.left_dock_width;
+                    }
+                } else {
+                    self.right_dock_width = w.clamp(180.0, 640.0);
+                    if self.preferences.general.remember_layout {
+                        self.preferences.general.right_dock_width = self.right_dock_width;
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_tools_panel_contents(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx = &ctx_owned;
                     // 1. Tools Grid
                     vgui_panel_frame(pal, true).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -3433,6 +5199,8 @@ impl PbrBuddyApp {
                             (BrushTool::Ellipse, "Ellipse", "Ellipse (O)"),
                             (BrushTool::Smudge, "Smudge", "Smudge Blend (J)"),
                             (BrushTool::Gradient, "Grad", "Linear Gradient (K)"),
+                            (BrushTool::SelectRect, "Select", "Rectangular Marquee Selection (T)"),
+                            (BrushTool::CloneStamp, "Clone", "Clone Stamp (C, Alt+Click source)"),
                         ];
                         let (cols, _cell_w) =
                             adaptive_grid_columns(ui.available_width(), 52.0, 3, 3.0);
@@ -3691,6 +5459,9 @@ impl PbrBuddyApp {
                                 self.mark_maps_dirty();
                             }
                         }
+                        if let Some(count) = outcome.extract_requested {
+                            let _ = self.extract_palette_from_canvas(count);
+                        }
                     });
 
                     ui.add_space(4.0);
@@ -3887,72 +5658,9 @@ impl PbrBuddyApp {
                             ui.add(egui::Slider::new(ov, 0.0..=1.0).text("Pressure"));
                         }
                     });
-                });
-            });
-
-        if let Some(r) = ctx.read_response(resize_id) {
-            if r.dragged() || r.drag_stopped() {
-                self.left_dock_width = resp.response.rect.width().clamp(150.0, 480.0);
-                if self.preferences.general.remember_layout {
-                    self.preferences.general.left_dock_width = self.left_dock_width;
-                }
-            }
-            if r.drag_stopped() && self.preferences.general.remember_layout {
-                self.persist_preferences_if_configured();
-            }
-        }
-        resp.response.rect
     }
 
-    fn render_right_dock(
-        &mut self,
-        ctx: &egui::Context,
-        pal: &ThemePalette,
-        right_w: f32,
-        right_min: f32,
-        right_max: f32,
-    ) -> Rect {
-        let dock_id = egui::Id::new("right_dock");
-        let resize_id = dock_id.with("__resize");
-        let is_dragging_before = ctx.read_response(resize_id).is_some_and(|r| r.dragged());
-        if !is_dragging_before || self.pending_dock_sync {
-            ctx.data_mut(|d| {
-                d.remove::<egui::panel::PanelState>(dock_id);
-            });
-        }
-
-        let window_w = ctx.screen_rect().width();
-        let range_min = if window_w < 520.0 || right_w < right_min {
-            0.0
-        } else {
-            right_min.min(right_w)
-        };
-        let range_max = right_max.max(right_w);
-        let resp = egui::SidePanel::right(dock_id)
-            .resizable(true)
-            .default_width(right_w)
-            .width_range(range_min..=range_max)
-            .frame(vgui_panel_frame(pal, false))
-            .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                ui.set_clip_rect(panel_rect);
-                let inner_max_w = panel_rect.width().max(1.0);
-                let inner_max_h = panel_rect.height().max(1.0);
-                ui.spacing_mut().slider_width = (right_w * 0.34).clamp(24.0, 96.0);
-                ui.spacing_mut().combo_width = (right_w * 0.45).clamp(32.0, 120.0);
-                let bar_vis = if inner_max_w < 24.0 || inner_max_h < 24.0 {
-                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-                } else {
-                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                };
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .min_scrolled_width(0.0)
-                    .min_scrolled_height(0.0)
-                    .max_width(inner_max_w)
-                    .max_height(inner_max_h)
-                    .scroll_bar_visibility(bar_vis)
-                    .show(ui, |ui| {
+    fn render_inspector_panel_contents(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
                         // 4-tab strip (wrapping cleanly for narrow docks)
                         ui.horizontal_wrapped(|ui| {
                             for (tab, label) in [
@@ -3975,21 +5683,6 @@ impl PbrBuddyApp {
                             InspectorTab::RetroFilter => self.render_tab_retro_filter(ui, pal),
                             InspectorTab::Export => self.render_tab_export(ui, pal),
                         }
-                    });
-            });
-
-        if let Some(r) = ctx.read_response(resize_id) {
-            if r.dragged() || r.drag_stopped() {
-                self.right_dock_width = resp.response.rect.width().clamp(220.0, 560.0);
-                if self.preferences.general.remember_layout {
-                    self.preferences.general.right_dock_width = self.right_dock_width;
-                }
-            }
-            if r.drag_stopped() && self.preferences.general.remember_layout {
-                self.persist_preferences_if_configured();
-            }
-        }
-        resp.response.rect
     }
 
     fn render_tab_pbr_gen(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
@@ -4018,26 +5711,56 @@ impl PbrBuddyApp {
             ui.add_space(4.0);
         }
 
-        let outcome = crate::ui_pbr::render_pbr_gen_tab_ex(
+        let outcome = crate::ui_pbr::render_pbr_gen_tab_with_rules_ex(
             ui,
             &mut self.channel_params,
             &mut self.pbr_options,
             &mut self.material_channels,
+            &mut self.color_mask_rules,
+            &self.available_presets,
+            &mut self.pbr_rules_ui,
+            self.picking_rule_color_idx,
             Some(&mut self.viewport.solo),
             pal,
         );
-        if outcome.params_changed {
+        if outcome.base.params_changed {
             self.seamless_paint = self.channel_params.seamless;
         }
-        if outcome.solo_changed {
+        if outcome.base.solo_changed {
             self.dirty_2d_tex = true;
             self.dirty_2d_rect = None;
             self.dirty_3d_tex = true;
             self.dirty_3d_rect = None;
             self.status_hint = format!("Solo channel: {}", solo_label(self.viewport.solo));
         }
-        self.dragging_slider |= outcome.dragging_slider;
-        if outcome.params_changed || outcome.options_changed || outcome.channels_changed {
+        self.dragging_slider |= outcome.base.dragging_slider;
+        if let Some(idx) = outcome.pick_rule_color_idx {
+            if self.picking_rule_color_idx == Some(idx) {
+                self.picking_rule_color_idx = None;
+                self.status_hint = "Cancelled color rule pick.".to_string();
+            } else {
+                self.picking_rule_color_idx = Some(idx);
+                self.status_hint = format!(
+                    "Click on the 2D canvas to pick target color for Rule {}.",
+                    idx + 1
+                );
+            }
+        }
+        if outcome.save_preset_requested {
+            let ctx = ui.ctx().clone();
+            self.action_save_material_preset(Some(&ctx));
+        }
+        if outcome.load_preset_requested {
+            let ctx = ui.ctx().clone();
+            self.action_load_material_preset(Some(&ctx));
+        }
+        if let Some(preset) = outcome.apply_preset {
+            self.apply_material_preset(&preset);
+        } else if outcome.rules_changed
+            || outcome.base.params_changed
+            || outcome.base.options_changed
+            || outcome.base.channels_changed
+        {
             self.mark_project_dirty();
             self.mark_maps_dirty();
         }
@@ -5091,12 +6814,13 @@ impl PbrBuddyApp {
             self.recompute_maps_full_now();
         }
 
+        self.export_ui.sync_pack_template(&mut self.export_options);
         let snap_opt = if self.preferences.export.include_pbrb_in_pack {
             Some(self.build_project_snapshot())
         } else {
             None
         };
-        let outcome = crate::ui_export::render_export_tab(
+        let outcome = crate::ui_export::render_export_tab_ex(
             ui,
             &mut self.export_ui,
             &mut self.dialog_runner,
@@ -5110,20 +6834,43 @@ impl PbrBuddyApp {
             &self.channel_params,
             &self.meshes,
             snap_opt.as_ref(),
+            &self.available_presets,
             pal,
         );
+        if outcome.pack_template_changed {
+            self.export_ui.sync_pack_template(&mut self.export_options);
+            self.mark_project_dirty();
+        }
         if outcome.options_changed {
             self.mark_project_dirty();
         }
         if let Some(dir) = outcome.export_dir_changed {
+            self.last_project_export_dir = Some(dir.clone());
+            self.mark_project_dirty();
             self.preferences.export.last_export_dir = Some(dir);
             self.persist_preferences_if_configured();
+        }
+        if outcome.export_report.is_some() {
+            if let Some(dir) = self.export_ui.export_dir_path() {
+                self.last_project_export_dir = Some(dir);
+            }
+            if let Some(t) = self.export_ui.last_export_target {
+                self.last_export_target = Some(t);
+            }
+            self.mark_project_dirty();
         }
         if let Some(msg) = outcome.status_message {
             self.status_hint = msg;
         }
         if let Some(err) = outcome.error {
             self.status_hint = format!("Export error: {err}");
+        }
+        if outcome.quick_re_export_requested {
+            let ctx = ui.ctx().clone();
+            self.quick_re_export_with_ctx(Some(&ctx));
+        }
+        if outcome.batch_convert_requested {
+            self.run_batch_convert_from_ui();
         }
 
         ui.add_space(4.0);
@@ -5363,18 +7110,19 @@ impl PbrBuddyApp {
         ui.vertical(|ui| {
             ui.spacing_mut().slider_width = (pane_rect.width() * 0.28).clamp(36.0, 96.0);
             let combo_w = (pane_rect.width() * 0.34).clamp(48.0, 92.0);
+            let narrow_3d = pane_rect.width() < 520.0;
             // Header row
-            ui.horizontal_wrapped(|ui| {
+            let render_3d_row1 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
                 ui.label(
                     egui::RichText::new("3D PBR Viewport")
                         .strong()
                         .color(pal.accent),
                 );
 
-                let mesh_lbl = self
+                let mesh_lbl = app
                     .custom_mesh_name
                     .clone()
-                    .unwrap_or_else(|| format!("{:?}", self.viewport.mesh_primitive));
+                    .unwrap_or_else(|| format!("{:?}", app.viewport.mesh_primitive));
                 egui::ComboBox::from_id_salt("mesh_combo")
                     .selected_text(mesh_lbl)
                     .width(combo_w)
@@ -5386,34 +7134,34 @@ impl PbrBuddyApp {
                             MeshPrimitive::Cylinder,
                             MeshPrimitive::Torus,
                         ] {
-                            let active = self.custom_mesh_name.is_none()
-                                && self.viewport.mesh_primitive == prim;
+                            let active = app.custom_mesh_name.is_none()
+                                && app.viewport.mesh_primitive == prim;
                             if ui
                                 .selectable_label(active, format!("{prim:?}"))
                                 .clicked()
                             {
-                                self.select_primitive(prim);
+                                app.select_primitive(prim);
                             }
                         }
                     });
 
                 if vgui_button(ui, "Import .obj/.glb", false, pal).clicked() {
-                    self.action_import_model(Some(ctx));
+                    app.action_import_model(Some(ctx));
                 }
 
                 if vgui_button(ui, "Frame", false, pal)
                     .on_hover_text("Frame active 3D mesh bounds")
                     .clicked()
                 {
-                    if let Some((min_v, max_v)) = compute_scene_bounds(&self.meshes) {
-                        self.viewport.camera.frame_bounds(min_v, max_v);
-                        self.dirty_3d_tex = true;
-                        self.status_hint = "Framed 3D mesh.".to_string();
+                    if let Some((min_v, max_v)) = compute_scene_bounds(&app.meshes) {
+                        app.viewport.camera.frame_bounds(min_v, max_v);
+                        app.dirty_3d_tex = true;
+                        app.status_hint = "Framed 3D mesh.".to_string();
                     }
                 }
 
                 egui::ComboBox::from_id_salt("light_combo")
-                    .selected_text(format!("{:?}", self.viewport.light_preset))
+                    .selected_text(format!("{:?}", app.viewport.light_preset))
                     .width(combo_w)
                     .show_ui(ui, |ui| {
                         for preset in [
@@ -5425,153 +7173,242 @@ impl PbrBuddyApp {
                         ] {
                             if ui
                                 .selectable_label(
-                                    self.viewport.light_preset == preset,
+                                    app.viewport.light_preset == preset,
                                     format!("{preset:?}"),
                                 )
                                 .clicked()
                             {
-                                self.viewport.apply_light_preset(preset);
-                                self.dirty_3d_tex = true;
+                                app.viewport.apply_light_preset(preset);
+                                app.dirty_3d_tex = true;
                             }
                         }
                     });
 
-                let proj_lbl = match self.viewport.camera.projection {
+                let proj_lbl = match app.viewport.camera.projection {
                     ProjectionMode::Perspective => "Persp",
                     ProjectionMode::Orthographic => "Ortho",
                 };
                 if vgui_button(
                     ui,
                     proj_lbl,
-                    self.viewport.camera.projection == ProjectionMode::Orthographic,
+                    app.viewport.camera.projection == ProjectionMode::Orthographic,
                     pal,
                 )
                 .clicked()
                 {
-                    self.viewport.camera.projection = match self.viewport.camera.projection {
+                    app.viewport.camera.projection = match app.viewport.camera.projection {
                         ProjectionMode::Perspective => ProjectionMode::Orthographic,
                         ProjectionMode::Orthographic => ProjectionMode::Perspective,
                     };
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
 
-                let nav_lbl = match self.viewport.camera.nav_mode {
+                let nav_lbl = match app.viewport.camera.nav_mode {
                     NavMode::Orbit => "Orbit",
                     NavMode::Fly => "Fly",
                 };
                 if vgui_button(
                     ui,
                     nav_lbl,
-                    self.viewport.camera.nav_mode == NavMode::Fly,
+                    app.viewport.camera.nav_mode == NavMode::Fly,
                     pal,
                 )
                 .clicked()
                 {
-                    self.viewport.camera.toggle_nav_mode();
-                    self.dirty_3d_tex = true;
+                    app.viewport.camera.toggle_nav_mode();
+                    app.dirty_3d_tex = true;
                 }
 
-                if vgui_button(ui, "Spin", self.viewport.auto_rotate, pal).clicked() {
-                    self.viewport.auto_rotate = !self.viewport.auto_rotate;
+                if vgui_button(ui, "Spin", app.viewport.auto_rotate, pal).clicked() {
+                    app.viewport.auto_rotate = !app.viewport.auto_rotate;
                 }
-                if vgui_button(ui, "Wire", self.viewport.show_wireframe, pal).clicked() {
-                    self.viewport.show_wireframe = !self.viewport.show_wireframe;
-                    self.dirty_3d_tex = true;
+                if vgui_button(ui, "Wire", app.viewport.show_wireframe, pal).clicked() {
+                    app.viewport.show_wireframe = !app.viewport.show_wireframe;
+                    app.dirty_3d_tex = true;
                 }
-                if vgui_button(ui, "UV Check", self.viewport_options.uv_checker_overlay, pal)
+                if vgui_button(ui, "UV Check", app.viewport_options.uv_checker_overlay, pal)
                     .on_hover_text("Toggle UV checker pattern on 3D mesh")
                     .clicked()
                 {
-                    self.viewport_options.uv_checker_overlay =
-                        !self.viewport_options.uv_checker_overlay;
-                    self.dirty_3d_tex = true;
+                    app.viewport_options.uv_checker_overlay =
+                        !app.viewport_options.uv_checker_overlay;
+                    app.dirty_3d_tex = true;
                 }
-            });
+                if vgui_button(ui, "Paint 3D", app.paint_3d_enabled, pal)
+                    .on_hover_text("Paint directly on 3D mesh with LMB (Alt+LMB/MMB/RMB orbits)")
+                    .clicked()
+                {
+                    app.paint_3d_enabled = !app.paint_3d_enabled;
+                    app.status_hint = if app.paint_3d_enabled {
+                        "3D Mesh Painting ON (LMB paints, MMB/RMB/Alt+LMB orbits).".to_string()
+                    } else {
+                        "3D Mesh Painting OFF (LMB orbits).".to_string()
+                    };
+                }
+                if vgui_button(ui, "Screenshot", false, pal)
+                    .on_hover_text("Save 3D viewport screenshot (F12)")
+                    .clicked()
+                {
+                    app.trigger_screenshot_3d(Some(ctx));
+                }
+            };
+            if narrow_3d {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pane_3d_row1_scroll")
+                    .min_scrolled_width(0.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| render_3d_row1(ui, self));
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| render_3d_row1(ui, self));
+            }
 
-            // Camera Presets + Lighting / Turntable sub-bar
-            ui.horizontal_wrapped(|ui| {
+            // Camera Presets + Lighting / Environment / POM / UV Tiling sub-bar
+            let render_3d_row2 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
                 for preset in crate::camera::CameraPreset::ALL {
                     if vgui_button(ui, preset.label(), false, pal).clicked() {
-                        self.viewport.camera.apply_preset(preset);
-                        self.dirty_3d_tex = true;
+                        app.viewport.camera.apply_preset(preset);
+                        app.dirty_3d_tex = true;
                     }
+                }
+                ui.separator();
+                egui::ComboBox::from_id_salt("env_preset_combo")
+                    .selected_text(app.viewport.env_preset.label())
+                    .width(combo_w.max(112.0))
+                    .show_ui(ui, |ui| {
+                        for preset in EnvironmentPreset::ALL {
+                            if ui
+                                .selectable_label(
+                                    app.viewport.env_preset == preset,
+                                    preset.label(),
+                                )
+                                .clicked()
+                            {
+                                app.apply_environment_preset(preset);
+                            }
+                        }
+                    });
+                if vgui_button(ui, "POM", app.viewport.parallax_enabled, pal)
+                    .on_hover_text("Toggle Parallax Occlusion Mapping (height depth)")
+                    .clicked()
+                {
+                    app.viewport.parallax_enabled = !app.viewport.parallax_enabled;
+                    app.dirty_3d_tex = true;
+                    app.mark_project_dirty();
+                }
+                if app.viewport.parallax_enabled {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.viewport.parallax_scale, 0.0..=0.15)
+                                .step_by(0.005)
+                                .show_value(false),
+                        )
+                        .on_hover_text("Parallax height depth scale")
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                        app.mark_project_dirty();
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut app.viewport.tiling, 1.0..=4.0)
+                            .step_by(1.0)
+                            .text("UV Tile"),
+                    )
+                    .changed()
+                {
+                    app.dirty_3d_tex = true;
+                    app.mark_project_dirty();
                 }
                 ui.separator();
                 ui.label(egui::RichText::new("Exp").small().color(pal.text_muted));
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.viewport_options.exposure, 0.2..=4.0)
+                        egui::Slider::new(&mut app.viewport_options.exposure, 0.2..=4.0)
                             .show_value(false),
                     )
                     .changed()
                 {
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
                 ui.label(egui::RichText::new("Amb").small().color(pal.text_muted));
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.viewport_options.ambient_strength, 0.0..=1.5)
+                        egui::Slider::new(&mut app.viewport_options.ambient_strength, 0.0..=1.5)
                             .show_value(false),
                     )
                     .changed()
                 {
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
                 ui.label(egui::RichText::new("Env").small().color(pal.text_muted));
                 if ui
                     .add(
                         egui::Slider::new(
-                            &mut self.viewport_options.env_rotation,
+                            &mut app.viewport_options.env_rotation,
                             -std::f32::consts::PI..=std::f32::consts::PI,
                         )
                         .show_value(false),
                     )
                     .changed()
                 {
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
-                if self.viewport.auto_rotate {
+                if app.viewport.auto_rotate {
                     ui.label(egui::RichText::new("SpinSpd").small().color(pal.text_muted));
                     ui.add(
-                        egui::Slider::new(&mut self.viewport_options.auto_rotate_speed, -3.0..=3.0)
+                        egui::Slider::new(&mut app.viewport_options.auto_rotate_speed, -3.0..=3.0)
                             .show_value(false),
                     );
                 }
-                if !self.last_mesh_warnings.is_empty() {
+                if !app.last_mesh_warnings.is_empty() {
                     ui.label(
-                        egui::RichText::new(format!("UV! ({})", self.last_mesh_warnings.len()))
+                        egui::RichText::new(format!("UV! ({})", app.last_mesh_warnings.len()))
                             .small()
                             .strong()
                             .color(pal.accent_bright),
                     )
-                    .on_hover_text(self.last_mesh_warnings.join("\n"));
+                    .on_hover_text(app.last_mesh_warnings.join("\n"));
                 }
-            });
+            };
+            if narrow_3d {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pane_3d_row2_scroll")
+                    .min_scrolled_width(0.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| render_3d_row2(ui, self));
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| render_3d_row2(ui, self));
+            }
 
             // Camera FOV + Light Azimuth / Elevation sub-bar
-            ui.horizontal_wrapped(|ui| {
-                if self.viewport.camera.projection == ProjectionMode::Perspective {
+            let render_3d_row3 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
+                if app.viewport.camera.projection == ProjectionMode::Perspective {
                     ui.label(egui::RichText::new("FOV").small().color(pal.text_muted));
                     if ui
                         .add(
-                            egui::Slider::new(&mut self.viewport.camera.fov_deg, 20.0..=110.0)
+                            egui::Slider::new(&mut app.viewport.camera.fov_deg, 20.0..=110.0)
                                 .show_value(true)
                                 .suffix("°"),
                         )
                         .changed()
                     {
-                        self.dirty_3d_tex = true;
+                        app.dirty_3d_tex = true;
                     }
                 } else {
                     ui.label(egui::RichText::new("Ortho").small().color(pal.text_muted));
                     if ui
                         .add(
-                            egui::Slider::new(&mut self.viewport.camera.ortho_scale, 0.25..=10.0)
+                            egui::Slider::new(&mut app.viewport.camera.ortho_scale, 0.25..=10.0)
                                 .show_value(true),
                         )
                         .changed()
                     {
-                        self.dirty_3d_tex = true;
+                        app.dirty_3d_tex = true;
                     }
                 }
 
@@ -5579,33 +7416,44 @@ impl PbrBuddyApp {
                 if ui
                     .add(
                         egui::Slider::new(
-                            &mut self.viewport.light_azimuth,
+                            &mut app.viewport.light_azimuth,
                             -std::f32::consts::PI..=std::f32::consts::PI,
                         )
                         .show_value(false),
                     )
                     .changed()
                 {
-                    if self.viewport.light_preset != LightPreset::Unlit {
-                        self.viewport.light_preset = LightPreset::Custom;
+                    if app.viewport.light_preset != LightPreset::Unlit {
+                        app.viewport.light_preset = LightPreset::Custom;
                     }
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
 
                 ui.label(egui::RichText::new("Elev").small().color(pal.text_muted));
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.viewport.light_elevation, -1.45..=1.45)
+                        egui::Slider::new(&mut app.viewport.light_elevation, -1.45..=1.45)
                             .show_value(false),
                     )
                     .changed()
                 {
-                    if self.viewport.light_preset != LightPreset::Unlit {
-                        self.viewport.light_preset = LightPreset::Custom;
+                    if app.viewport.light_preset != LightPreset::Unlit {
+                        app.viewport.light_preset = LightPreset::Custom;
                     }
-                    self.dirty_3d_tex = true;
+                    app.dirty_3d_tex = true;
                 }
-            });
+            };
+            if narrow_3d {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pane_3d_row3_scroll")
+                    .min_scrolled_width(0.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| render_3d_row3(ui, self));
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| render_3d_row3(ui, self));
+            }
 
             // 3D Viewport Well (strictly bounded to pane_rect)
             let cursor_min = ui.cursor().min;
@@ -5637,7 +7485,8 @@ impl PbrBuddyApp {
             self.last_layout_report.viewport_3d_metrics = metrics;
             self.last_layout_report.hardware_3d_active = hw_active;
 
-            let surround = viewport_surround_color(self.theme, self.neutral_surround);
+            let bg_rgb = self.effective_3d_bg_rgb();
+            let surround = Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
             ui.painter().rect_filled(well_rect, Rounding::ZERO, surround);
 
             if self.viewport.auto_rotate {
@@ -5650,7 +7499,7 @@ impl PbrBuddyApp {
             }
 
             if hw_active {
-                let bg = [surround.r(), surround.g(), surround.b()];
+                let bg = bg_rgb;
                 let use_checker = self.viewport_options.uv_checker_overlay;
                 if use_checker {
                     let _ = self.ensure_uv_checker_maps();
@@ -5703,15 +7552,42 @@ impl PbrBuddyApp {
             paint_sunken_bevel(ui.painter(), well_rect, pal);
 
             // Interactions over 3D well
-            let (shift, rmb_down, mmb_down, scroll_y) = ctx.input(|i| {
-                (
-                    i.modifiers.shift,
-                    i.pointer.button_down(egui::PointerButton::Secondary),
-                    i.pointer.button_down(egui::PointerButton::Middle),
-                    i.smooth_scroll_delta.y,
-                )
-            });
+            let (shift, alt, lmb_pressed, lmb_down, lmb_released, rmb_down, mmb_down, scroll_y) =
+                ctx.input(|i| {
+                    (
+                        i.modifiers.shift,
+                        i.modifiers.alt,
+                        i.pointer.button_pressed(egui::PointerButton::Primary),
+                        i.pointer.button_down(egui::PointerButton::Primary),
+                        i.pointer.button_released(egui::PointerButton::Primary),
+                        i.pointer.button_down(egui::PointerButton::Secondary),
+                        i.pointer.button_down(egui::PointerButton::Middle),
+                        i.smooth_scroll_delta.y,
+                    )
+                });
             self.rmb_held_3d = (resp.hovered() || resp.dragged()) && rmb_down && !shift;
+
+            let paint_3d_lmb = self.paint_3d_enabled && !alt && !rmb_down && !mmb_down;
+            if paint_3d_lmb {
+                let raw_pressure = self.current_raw_pressure(ctx);
+                if lmb_pressed && resp.hovered() {
+                    if let Some(pos) = resp
+                        .hover_pos()
+                        .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                    {
+                        self.begin_3d_paint_stroke(pos, well_rect, raw_pressure);
+                    }
+                } else if lmb_down && self.painting_3d_active {
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        self.drag_3d_paint_stroke(pos, well_rect, raw_pressure);
+                    }
+                }
+                if lmb_released || !lmb_down {
+                    self.finish_3d_paint_stroke();
+                }
+            } else if self.painting_3d_active {
+                self.finish_3d_paint_stroke();
+            }
 
             if resp.dragged() {
                 let delta = resp.drag_delta();
@@ -5721,7 +7597,7 @@ impl PbrBuddyApp {
                 } else if mmb_down && shift {
                     self.viewport.camera.pan_drag(delta.x, delta.y);
                     self.dirty_3d_tex = true;
-                } else {
+                } else if !self.paint_3d_enabled || alt || mmb_down || rmb_down {
                     self.viewport.camera.orbit_drag(delta.x, delta.y);
                     self.dirty_3d_tex = true;
                 }
@@ -5801,40 +7677,106 @@ impl PbrBuddyApp {
     fn render_2d_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &ThemePalette) {
         let pane_rect = ui.max_rect();
         ui.vertical(|ui| {
+            let narrow_2d = pane_rect.width() < 520.0;
             // Header row
-            ui.horizontal_wrapped(|ui| {
+            let render_2d_header = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
                 ui.label(
                     egui::RichText::new("2D UV / Texture")
                         .strong()
                         .color(pal.accent),
                 );
-                if vgui_button(ui, "Grid", self.show_grid_2d, pal).clicked() {
-                    self.show_grid_2d = !self.show_grid_2d;
+                if vgui_button(ui, "Grid", app.show_grid_2d, pal).clicked() {
+                    app.show_grid_2d = !app.show_grid_2d;
                 }
-                if vgui_button(ui, "UV Overlay", self.show_uv_2d, pal).clicked() {
-                    self.show_uv_2d = !self.show_uv_2d;
+                if vgui_button(ui, "UV Overlay", app.show_uv_2d, pal).clicked() {
+                    app.show_uv_2d = !app.show_uv_2d;
                 }
-                let tile_lbl = format!(
-                    "{}x{}",
-                    self.viewport_options.tiling_preview_2d, self.viewport_options.tiling_preview_2d
-                );
-                if vgui_button(
-                    ui,
-                    &tile_lbl,
-                    self.viewport_options.tiling_preview_2d > 1,
-                    pal,
-                )
-                .on_hover_text("Cycle 2D seamless tiling preview (1x1 / 2x2 / 3x3)")
-                .clicked()
+                for (mode, lbl) in [(1u32, "1x1"), (2, "2x2"), (3, "3x3")] {
+                    if vgui_button(ui, lbl, app.viewport_options.tiling_preview_2d == mode, pal)
+                        .on_hover_text("Set 2D seamless tiling preview")
+                        .clicked()
+                    {
+                        app.viewport_options.tiling_preview_2d = mode;
+                    }
+                }
+                if vgui_button(ui, "Offset W/2", false, pal)
+                    .on_hover_text("Shift canvas by (W/2, H/2) to edit wrap seams")
+                    .clicked()
                 {
-                    self.viewport_options.tiling_preview_2d =
-                        match self.viewport_options.tiling_preview_2d {
-                            1 => 2,
-                            2 => 3,
-                            _ => 1,
-                        };
+                    let _ = app.apply_offset_half_canvas(false);
                 }
-                let cmp_lbl = self
+                if vgui_button(ui, "Un-Offset", false, pal)
+                    .on_hover_text("Shift canvas back by (-W/2, -H/2)")
+                    .clicked()
+                {
+                    let _ = app.apply_offset_half_canvas(true);
+                }
+                if vgui_button(ui, "Watch Base", app.watch_base_image_enabled, pal)
+                    .on_hover_text("Automatically reload watched base image when modified on disk")
+                    .clicked()
+                {
+                    app.watch_base_image_enabled = !app.watch_base_image_enabled;
+                    app.last_watched_meta = app
+                        .watched_base_image
+                        .as_deref()
+                        .and_then(Self::read_file_meta);
+                    app.mark_project_dirty();
+                    app.status_hint = if app.watch_base_image_enabled {
+                        "Watch Base Image enabled.".to_string()
+                    } else {
+                        "Watch Base Image disabled.".to_string()
+                    };
+                }
+                if vgui_button(ui, "Flip H", false, pal)
+                    .on_hover_text("Flip selection (or active layer) horizontally")
+                    .clicked()
+                {
+                    let _ = app.flip_selection_or_layer_horizontal();
+                }
+                if vgui_button(ui, "Flip V", false, pal)
+                    .on_hover_text("Flip selection (or active layer) vertically")
+                    .clicked()
+                {
+                    let _ = app.flip_selection_or_layer_vertical();
+                }
+                if vgui_button(ui, "Rot 90 CW", false, pal)
+                    .on_hover_text("Rotate selection (or active layer) 90° clockwise")
+                    .clicked()
+                {
+                    let _ = app.rotate_selection_or_layer_90(true);
+                }
+                if vgui_button(ui, "Rot 90 CCW", false, pal)
+                    .on_hover_text("Rotate selection (or active layer) 90° counter-clockwise")
+                    .clicked()
+                {
+                    let _ = app.rotate_selection_or_layer_90(false);
+                }
+                if app.selection_2d.is_some()
+                    && vgui_button(ui, "Clear Sel", false, pal)
+                        .on_hover_text("Clear 2D marquee selection (Ctrl+D / Esc)")
+                        .clicked()
+                {
+                    app.clear_selection_2d();
+                }
+                if app.active_tool == BrushTool::CloneStamp {
+                    if vgui_button(ui, "Pick Source", app.clone_picking, pal)
+                        .on_hover_text("Click 2D canvas to set Clone Stamp source (or Alt+Click)")
+                        .clicked()
+                    {
+                        app.clone_picking = !app.clone_picking;
+                    }
+                    let src_lbl = match app.clone_source {
+                        Some([sx, sy]) => format!("Src:({},{})", sx as i32, sy as i32),
+                        None => "Src:None".to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(src_lbl)
+                            .monospace()
+                            .small()
+                            .color(pal.text_muted),
+                    );
+                }
+                let cmp_lbl = app
                     .viewport_options
                     .compare_channel
                     .map(solo_label)
@@ -5844,10 +7786,10 @@ impl PbrBuddyApp {
                     .width(92.0)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(self.viewport_options.compare_channel.is_none(), "Off")
+                            .selectable_label(app.viewport_options.compare_channel.is_none(), "Off")
                             .clicked()
                         {
-                            self.viewport_options.compare_channel = None;
+                            app.viewport_options.compare_channel = None;
                         }
                         for ch in [
                             ChannelId::Diffuse,
@@ -5860,18 +7802,18 @@ impl PbrBuddyApp {
                         ] {
                             if ui
                                 .selectable_label(
-                                    self.viewport_options.compare_channel == Some(ch),
+                                    app.viewport_options.compare_channel == Some(ch),
                                     solo_label(ch),
                                 )
                                 .clicked()
                             {
-                                self.viewport_options.compare_channel = Some(ch);
+                                app.viewport_options.compare_channel = Some(ch);
                             }
                         }
                     });
-                if self.viewport_options.compare_channel.is_some() {
+                if app.viewport_options.compare_channel.is_some() {
                     ui.add(
-                        egui::Slider::new(&mut self.viewport_options.compare_split, 0.0..=1.0)
+                        egui::Slider::new(&mut app.viewport_options.compare_split, 0.0..=1.0)
                             .show_value(false),
                     );
                 }
@@ -5879,8 +7821,8 @@ impl PbrBuddyApp {
                     .on_hover_text("Fit canvas to 2D pane (F)")
                     .clicked()
                 {
-                    self.zoom_2d = 1.0;
-                    self.pan_2d = [0.0, 0.0];
+                    app.zoom_2d = 1.0;
+                    app.pan_2d = [0.0, 0.0];
                 }
                 if vgui_button(ui, "1:1", false, pal)
                     .on_hover_text("Reset zoom to 1:1 native texel scale")
@@ -5888,25 +7830,36 @@ impl PbrBuddyApp {
                 {
                     let pane_w = (pane_rect.width() - 24.0).max(16.0);
                     let pane_h = (pane_rect.height() - 72.0).max(16.0);
-                    let tw = self.layers.width.max(1) as f32;
-                    let th = self.layers.height.max(1) as f32;
+                    let tw = app.layers.width.max(1) as f32;
+                    let th = app.layers.height.max(1) as f32;
                     let fit_s = (pane_w / tw).min(pane_h / th).max(0.1);
-                    self.zoom_2d = (1.0 / fit_s).clamp(0.25, 12.0);
-                    self.pan_2d = [0.0, 0.0];
+                    app.zoom_2d = (1.0 / fit_s).clamp(0.25, 12.0);
+                    app.pan_2d = [0.0, 0.0];
                 }
                 ui.label(
-                    egui::RichText::new(format!("{:.0}%", self.zoom_2d * 100.0))
+                    egui::RichText::new(format!("{:.0}%", app.zoom_2d * 100.0))
                         .monospace()
                         .small()
                         .color(pal.text_muted),
                 );
                 if vgui_button(ui, "Load Texture...", false, pal).clicked() {
-                    self.action_import_base_texture(false, Some(ctx));
+                    app.action_import_base_texture(false, Some(ctx));
                 }
                 if vgui_button(ui, "Reset Sample", false, pal).clicked() {
-                    self.request_new_project_with_guard();
+                    app.request_new_project_with_guard();
                 }
-            });
+            };
+            if narrow_2d {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pane_2d_header_scroll")
+                    .min_scrolled_width(0.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| render_2d_header(ui, self));
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| render_2d_header(ui, self));
+            }
 
             // 2D Canvas Well (strictly bounded to pane_rect)
             let cursor_min = ui.cursor().min;
@@ -6205,17 +8158,73 @@ impl PbrBuddyApp {
                 }
             }
 
+            // 2D Selection marquee & Clone Stamp source marker
+            if let Some(sel) = self.selection_2d {
+                let x0 = canvas_rect.min.x + (sel.x as f32 / tex_w) * disp_w;
+                let y0 = canvas_rect.min.y + (sel.y as f32 / tex_h) * disp_h;
+                let x1 = canvas_rect.min.x + ((sel.x + sel.w) as f32 / tex_w) * disp_w;
+                let y1 = canvas_rect.min.y + ((sel.y + sel.h) as f32 / tex_h) * disp_h;
+                let corners = [
+                    Pos2::new(x0, y0),
+                    Pos2::new(x1, y0),
+                    Pos2::new(x1, y1),
+                    Pos2::new(x0, y1),
+                    Pos2::new(x0, y0),
+                ];
+                clip_painter.add(egui::Shape::line(
+                    corners.to_vec(),
+                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(15, 15, 18, 200)),
+                ));
+                clip_painter.add(egui::Shape::dashed_line(
+                    &corners,
+                    Stroke::new(1.5_f32, pal.accent_bright),
+                    5.0,
+                    4.0,
+                ));
+            }
+            if self.active_tool == BrushTool::CloneStamp {
+                if let Some([sx, sy]) = self.clone_source {
+                    let sp = Pos2::new(
+                        canvas_rect.min.x + ((sx + 0.5) / tex_w) * disp_w,
+                        canvas_rect.min.y + ((sy + 0.5) / tex_h) * disp_h,
+                    );
+                    let sc = Color32::from_rgb(90, 235, 255);
+                    clip_painter.circle_stroke(sp, 6.0, Stroke::new(1.5_f32, sc));
+                    clip_painter.line_segment(
+                        [Pos2::new(sp.x - 9.0, sp.y), Pos2::new(sp.x + 9.0, sp.y)],
+                        Stroke::new(1.2_f32, sc),
+                    );
+                    clip_painter.line_segment(
+                        [Pos2::new(sp.x, sp.y - 9.0), Pos2::new(sp.x, sp.y + 9.0)],
+                        Stroke::new(1.2_f32, sc),
+                    );
+                }
+            }
+
             // Live 2D Brush Preview & Hover Cursor Tracking
+            let tiles_2d = self.viewport_options.tiling_preview_2d.clamp(1, 3);
+            let (tile_min, tile_max) = match tiles_2d {
+                2 => (0.0f32, 2.0f32),
+                3 => (-1.0f32, 2.0f32),
+                _ => (0.0f32, 1.0f32),
+            };
+            let in_tile_grid = |tx_f: f32, ty_f: f32| -> bool {
+                tx_f >= tile_min * tex_w
+                    && tx_f < tile_max * tex_w
+                    && ty_f >= tile_min * tex_h
+                    && ty_f < tile_max * tex_h
+            };
+
             let raw_pressure = self.current_raw_pressure(ctx);
             let hover_pos = resp.hover_pos();
             if let Some(pos) = hover_pos {
                 let tx_f = ((pos.x - canvas_rect.min.x) / disp_w) * tex_w;
                 let ty_f = ((pos.y - canvas_rect.min.y) / disp_h) * tex_h;
-                let ix = (tx_f.floor() as i32).clamp(0, self.layers.width as i32 - 1);
-                let iy = (ty_f.floor() as i32).clamp(0, self.layers.height as i32 - 1);
+                let ix = (tx_f.floor() as i32).rem_euclid(self.layers.width as i32);
+                let iy = (ty_f.floor() as i32).rem_euclid(self.layers.height as i32);
                 self.cursor_2d = [ix, iy];
 
-                if canvas_rect.contains(pos) {
+                if in_tile_grid(tx_f, ty_f) {
                     let eff_sz = self.tablet.effective_size(self.brush_size, raw_pressure);
                     let px_scale = disp_w / tex_w;
                     let sampled = if self.active_tool == BrushTool::Eyedropper {
@@ -6635,15 +8644,50 @@ impl PbrBuddyApp {
                 if let Some(pos) = hover_pos {
                     let tx_f = ((pos.x - canvas_rect.min.x) / disp_w) * tex_w;
                     let ty_f = ((pos.y - canvas_rect.min.y) / disp_h) * tex_h;
-                    if tx_f >= 0.0 && tx_f < tex_w && ty_f >= 0.0 && ty_f < tex_h {
-                        let fx = tx_f.floor();
-                        let fy = ty_f.floor();
-                        if alt_down {
+                    if in_tile_grid(tx_f, ty_f) {
+                        let fx = tx_f.floor().rem_euclid(tex_w);
+                        let fy = ty_f.floor().rem_euclid(tex_h);
+                        let tile_ox = (tx_f / tex_w).floor() * tex_w;
+                        let tile_oy = (ty_f / tex_h).floor() * tex_h;
+                        if let Some(rule_idx) = self.picking_rule_color_idx.take() {
+                            let c = self.pick_visible_color(fx as i32, fy as i32);
+                            if let Some(rule) = self.color_mask_rules.get_mut(rule_idx) {
+                                rule.target_rgb = [c[0], c[1], c[2]];
+                                self.mark_project_dirty();
+                                self.mark_maps_dirty();
+                                self.status_hint = format!(
+                                    "Picked Rule {} color #{:02X}{:02X}{:02X}.",
+                                    rule_idx + 1,
+                                    c[0],
+                                    c[1],
+                                    c[2]
+                                );
+                            }
+                        } else if self.active_tool == BrushTool::CloneStamp
+                            && (alt_down || self.clone_picking)
+                        {
+                            self.clone_source = Some([fx, fy]);
+                            self.clone_picking = false;
+                            self.status_hint = format!(
+                                "Clone source set to ({}, {}).",
+                                fx as i32, fy as i32
+                            );
+                        } else if alt_down {
                             let c = self.pick_visible_color(fx as i32, fy as i32);
                             self.set_fg_color(c);
                             self.status_hint = format!(
                                 "Picked color #{:02X}{:02X}{:02X} (Alt+Click).",
                                 c[0], c[1], c[2]
+                            );
+                        } else if !ctrl_down && self.active_tool == BrushTool::SelectRect {
+                            self.drag_tile_offset_2d = [tile_ox, tile_oy];
+                            let p = [fx as i32, fy as i32];
+                            self.selection_drag_start = Some(p);
+                            self.selection_2d = SelectionRect::from_points_clamped(
+                                p,
+                                p,
+                                self.layers.width,
+                                self.layers.height,
                             );
                         } else if !ctrl_down
                             && shift_down
@@ -6660,6 +8704,7 @@ impl PbrBuddyApp {
                         {
                             self.paint_straight_line_from_last(fx, fy, raw_pressure);
                         } else if !ctrl_down {
+                            self.drag_tile_offset_2d = [tile_ox, tile_oy];
                             self.handle_2d_press(fx, fy, raw_pressure);
                         }
                     }
@@ -6668,12 +8713,27 @@ impl PbrBuddyApp {
                 && self.brush_adjust_drag.is_none()
                 && !ctrl_down
                 && lmb_down
-                && (self.stroke_snapshot_pushed || self.line_rect_start.is_some())
+                && (self.selection_drag_start.is_some()
+                    || self.stroke_snapshot_pushed
+                    || self.line_rect_start.is_some())
             {
                 if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let tx_f = ((pos.x - canvas_rect.min.x) / disp_w) * tex_w;
-                    let ty_f = ((pos.y - canvas_rect.min.y) / disp_h) * tex_h;
-                    self.handle_2d_drag(tx_f.floor(), ty_f.floor(), raw_pressure);
+                    let tx_f = ((pos.x - canvas_rect.min.x) / disp_w) * tex_w
+                        - self.drag_tile_offset_2d[0];
+                    let ty_f = ((pos.y - canvas_rect.min.y) / disp_h) * tex_h
+                        - self.drag_tile_offset_2d[1];
+                    if let Some(start) = self.selection_drag_start {
+                        let cx = (tx_f.floor() as i32).clamp(0, self.layers.width as i32 - 1);
+                        let cy = (ty_f.floor() as i32).clamp(0, self.layers.height as i32 - 1);
+                        self.selection_2d = SelectionRect::from_points_clamped(
+                            start,
+                            [cx, cy],
+                            self.layers.width,
+                            self.layers.height,
+                        );
+                    } else {
+                        self.handle_2d_drag(tx_f.floor(), ty_f.floor(), raw_pressure);
+                    }
                 }
             }
 
@@ -6737,9 +8797,13 @@ impl PbrBuddyApp {
             }
 
             if lmb_released {
+                self.selection_drag_start = None;
                 self.handle_2d_release(raw_pressure);
-            } else if !lmb_down && (self.stroke_snapshot_pushed || self.line_rect_start.is_some()) {
-                self.finish_active_stroke();
+            } else if !lmb_down {
+                self.selection_drag_start = None;
+                if self.stroke_snapshot_pushed || self.line_rect_start.is_some() {
+                    self.finish_active_stroke();
+                }
             }
 
             paint_sunken_bevel(ui.painter(), well_rect, pal);
@@ -6911,6 +8975,8 @@ impl PbrBuddyApp {
             self.last_paint_pt = None;
             self.last_smoothed_pt = None;
             self.line_rect_pressure = 1.0;
+            self.clone_stroke_offset = None;
+            self.clone_source_snapshot = None;
             let _ = self.history.commit_tile_patch();
         }
     }
@@ -7186,6 +9252,83 @@ impl PbrBuddyApp {
                 self.last_smoothed_pt = Some([tx, ty]);
                 self.last_paint_pressure = raw_pressure;
             }
+            BrushTool::SelectRect => {
+                let p = [
+                    (tx.floor() as i32).clamp(0, self.layers.width as i32 - 1),
+                    (ty.floor() as i32).clamp(0, self.layers.height as i32 - 1),
+                ];
+                self.selection_drag_start = Some(p);
+                self.selection_2d = SelectionRect::from_points_clamped(
+                    p,
+                    p,
+                    self.layers.width,
+                    self.layers.height,
+                );
+            }
+            BrushTool::CloneStamp => {
+                let Some(src) = self.clone_source else {
+                    self.status_hint =
+                        "Alt+Click (or 'Pick Source') to set Clone Stamp source first.".to_string();
+                    return;
+                };
+                let Some((snapshot, layer_id)) = self.layers.selected_layer().and_then(|l| {
+                    if self.edit_mask {
+                        l.mask.clone().map(|m| (m, l.id))
+                    } else if matches!(l.kind, LayerKind::Base | LayerKind::Paint) {
+                        Some((l.rgba.clone(), l.id))
+                    } else {
+                        None
+                    }
+                }) else {
+                    self.status_hint = if self.edit_mask {
+                        "Selected layer has no mask (+Mask in Layers tab first).".to_string()
+                    } else {
+                        "Select a Base or Paint layer to Clone Stamp.".to_string()
+                    };
+                    return;
+                };
+                let target = if self.edit_mask {
+                    PatchTarget::Mask
+                } else {
+                    PatchTarget::Rgba
+                };
+                self.history
+                    .begin_tile_patch(&self.layers, self.layers.selected_index, target);
+                let eff_sz = self.tablet.effective_size(self.brush_size, raw_pressure);
+                let eff_op = self.tablet.effective_opacity(self.brush_opacity, raw_pressure);
+                let pad = (eff_sz * 0.5).ceil() as i64 + 2;
+                self.capture_wrapped_tile_box(
+                    tx.floor() as i64 - pad,
+                    ty.floor() as i64 - pad,
+                    tx.ceil() as i64 + pad,
+                    ty.ceil() as i64 + pad,
+                );
+                let lock_alpha = self.is_selected_layer_alpha_locked();
+                let dirty = self.layers.clone_stamp_dab(
+                    &snapshot,
+                    tx,
+                    ty,
+                    src[0],
+                    src[1],
+                    eff_sz,
+                    self.brush_options.hardness,
+                    eff_op,
+                    self.seamless_paint,
+                    self.edit_mask,
+                    lock_alpha,
+                );
+                self.clone_source_snapshot = Some(snapshot);
+                self.clone_stroke_offset = Some([src[0] - tx, src[1] - ty]);
+                self.stroke_snapshot_pushed = true;
+                self.last_paint_pt = Some([tx, ty]);
+                self.last_smoothed_pt = Some([tx, ty]);
+                self.last_paint_pressure = raw_pressure;
+                if let Some(rect) = dirty {
+                    self.history.bump_layer_epoch(layer_id);
+                    self.mark_project_dirty();
+                    self.mark_maps_dirty_rect(rect);
+                }
+            }
             tool => {
                 let target = if self.edit_mask || tool == BrushTool::Mask {
                     PatchTarget::Mask
@@ -7239,6 +9382,45 @@ impl PbrBuddyApp {
             return;
         }
         self.last_stroke_angle_rad = dy.atan2(dx);
+
+        if self.active_tool == BrushTool::CloneStamp {
+            if let (Some(snapshot), Some(offset)) = (
+                self.clone_source_snapshot.clone(),
+                self.clone_stroke_offset,
+            ) {
+                let eff_sz = self.tablet.effective_size(self.brush_size, raw_pressure);
+                let eff_op = self.tablet.effective_opacity(self.brush_opacity, raw_pressure);
+                let pad = (eff_sz * 0.5).ceil() as i64 + 2;
+                let min_x = prev_stamp[0].min(next_smooth[0]).floor() as i64 - pad;
+                let max_x = prev_stamp[0].max(next_smooth[0]).ceil() as i64 + pad;
+                let min_y = prev_stamp[1].min(next_smooth[1]).floor() as i64 - pad;
+                let max_y = prev_stamp[1].max(next_smooth[1]).ceil() as i64 + pad;
+                self.capture_wrapped_tile_box(min_x, min_y, max_x, max_y);
+                let lock_alpha = self.is_selected_layer_alpha_locked();
+                let dirty = self.layers.clone_stamp_stroke(
+                    &snapshot,
+                    &[prev_stamp, next_smooth],
+                    prev_stamp[0] + offset[0],
+                    prev_stamp[1] + offset[1],
+                    eff_sz,
+                    self.brush_options.hardness,
+                    eff_op,
+                    self.seamless_paint,
+                    self.edit_mask,
+                    lock_alpha,
+                );
+                if let Some(rect) = dirty {
+                    if let Some(l) = self.layers.selected_layer() {
+                        self.history.bump_layer_epoch(l.id);
+                    }
+                    self.last_paint_pt = Some(next_smooth);
+                    self.last_paint_pressure = raw_pressure;
+                    self.mark_project_dirty();
+                    self.mark_maps_dirty_rect(rect);
+                }
+            }
+            return;
+        }
 
         if self.active_tool == BrushTool::Smudge {
             let eff_size = self.tablet.effective_size(self.brush_size, raw_pressure);
@@ -7489,6 +9671,8 @@ impl PbrBuddyApp {
             }
             let _ = self.history.commit_tile_patch();
         }
+        self.clone_stroke_offset = None;
+        self.clone_source_snapshot = None;
         self.stroke_snapshot_pushed = false;
         self.last_paint_pt = None;
         self.last_smoothed_pt = None;
@@ -8029,73 +10213,20 @@ impl PbrBuddyApp {
             return;
         }
         let mut open = self.show_overview_modal;
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 24.0).max(260.0);
-        let max_h = (screen.height() - 24.0).max(220.0);
-        egui::Window::new("PBRBuddy — Overview, Controls & Brush Alpha Attributions")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(560.0_f32.min(max_w))
-            .default_height(460.0_f32.min(max_h))
-            .max_width(max_w)
-            .max_height(max_h)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("What is PBRBuddy?")
-                            .heading()
-                            .color(pal.accent),
-                    );
-                    ui.label(
-                        "PBRBuddy is a fast desktop Rust tool for retro-oriented PBR texture \
-                         generation and 2D texture painting. Drop in a base texture or 3D model \
-                         (.obj / .glb) to derive Diffuse, R16 Height, Normal (Sobel/Scharr), \
-                         Roughness, Metallic, Ambient Occlusion, and Emission maps in real time.",
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Core Workflow")
-                            .heading()
-                            .color(pal.accent),
-                    );
-                    ui.label("1. Import a base image or 3D model (.obj/.glb/.gltf) or paint on the sample crate.");
-                    ui.label("2. Tune Height, Normal, Roughness, Metallic, AO, and Emission in the PBR Gen tab.");
-                    ui.label("3. Stack Base, Paint, Fill, Filter, and Mask layers in the Layers tab.");
-                    ui.label("4. Apply Retro Filters (Pixelizer, Resize, Indexed Palette + Dithering, UV Dilation).");
-                    ui.label("5. Export PNG/JPG/BMP + packed ORM, Godot 4.4-4.8+ .tres, Blender 4.4-4.8+ .py, .glb, or .pbrb.");
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Viewport & Tablet Controls")
-                            .heading()
-                            .color(pal.accent),
-                    );
-                    ui.label("• 3D Orbit / Pan / Zoom: LMB drag to orbit, Shift+MMB drag to pan, Scroll to zoom.");
-                    ui.label("• Recenter Viewport (F): Press F over 3D or 2D viewport to frame/recenter.");
-                    ui.label("• Fullscreen (F11): Toggle fullscreen workspace anytime with F11.");
-                    ui.label("• Godot-like Fly Mode: Hold RMB + WASD/QE (or toggle Fly mode), RMB+Scroll changes fly speed.");
-                    ui.label("• Live Light Rotation: Shift+RMB drag in 3D viewport, or Arrow keys / Azim-Elev sliders.");
-                    ui.label("• Substance Brush Shortcuts: Ctrl+RMB drag (Size/Hardness), Ctrl+LMB drag (Flow/Angle), [ / ] (Size), Ctrl+[/] (Flow), Shift+[/] (Hardness), Alt+[/] (Angle), Alt+Click or P (Pick), Shift+Click (Straight Line), V (Symmetry X), X (Swap Colors).");
-                    ui.label("• Channel Solo: Keys 1..8 switch Final / Diffuse / Height / Normal / Roughness / Metallic / AO / Emission.");
-                    ui.label("• Stylus Pressure: Native pen/touch pressure (Windows WM_POINTER / Linux touch force) + Manual Pressure Test slider.");
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Brush Alpha Attributions")
-                            .heading()
-                            .color(pal.accent),
-                    );
-                    ui.label(BUNDLED_ALPHA_ATTRIBUTION);
-                    for a in &self.alphas {
-                        ui.label(
-                            egui::RichText::new(format!("• {} ({}x{}): {}", a.name, a.width, a.height, a.attribution))
-                                .small()
-                                .color(pal.text_muted),
-                        );
-                    }
-                });
-            });
+        let out = crate::ui_help::render_help_window(
+            ctx,
+            &mut open,
+            &mut self.help_ui,
+            pal,
+            &self.alphas,
+        );
         self.show_overview_modal = open;
+        if out.open_controls_modal {
+            self.show_controls_modal = true;
+        }
+        if out.open_preferences_modal {
+            self.show_preferences_modal = true;
+        }
     }
 
     fn render_discard_confirm_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -8168,6 +10299,16 @@ impl PbrBuddyApp {
 
         self.dragging_slider = false;
         self.poll_dialogs(ctx);
+        if self.pending_screenshot_save {
+            if let Some((w, h, rgba)) = self.gl_viewport.take_captured_screenshot() {
+                self.pending_screenshot_save = false;
+                self.captured_screenshot_rgba = Some((w, h, rgba));
+                self.spawn_save_screenshot_dialog(Some(ctx));
+            }
+        }
+        if self.poll_watched_base_image(frame_start) {
+            ctx.request_repaint();
+        }
 
         // Protect against accidental window close when unsaved changes exist
         if ctx.input(|i| i.viewport().close_requested())
@@ -8212,26 +10353,120 @@ impl PbrBuddyApp {
         self.render_menu_and_context_bars(ctx, &pal);
         self.render_status_bar(ctx, &pal);
 
+        let tools_w = self.left_dock_width.clamp(140.0, 560.0);
+        let inspector_w = self.right_dock_width.clamp(180.0, 640.0);
+        let tools_mode = self.tools_panel_dock;
+        let insp_mode = self.inspector_panel_dock;
+        let desired_left = (if tools_mode == PanelDockMode::DockLeft {
+            tools_w
+        } else {
+            0.0
+        }) + (if insp_mode == PanelDockMode::DockLeft {
+            inspector_w
+        } else {
+            0.0
+        });
+        let desired_right = (if tools_mode == PanelDockMode::DockRight {
+            tools_w
+        } else {
+            0.0
+        }) + (if insp_mode == PanelDockMode::DockRight {
+            inspector_w
+        } else {
+            0.0
+        });
         let dock_bounds = solve_dock_widths(
             window_rect.width(),
-            self.left_dock_width,
-            self.right_dock_width,
+            desired_left,
+            desired_right,
             240.0,
         );
-        self.last_layout_report.left_dock_rect = self.render_left_dock(
-            ctx,
-            &pal,
-            dock_bounds.left_w,
-            dock_bounds.left_min,
-            dock_bounds.left_max,
-        );
-        self.last_layout_report.right_dock_rect = self.render_right_dock(
-            ctx,
-            &pal,
-            dock_bounds.right_w,
-            dock_bounds.right_min,
-            dock_bounds.right_max,
-        );
+        let win_resized = (self.last_dock_window_w - window_rect.width()).abs() > 1.0;
+        let reset_panel_state = self.pending_dock_sync || win_resized;
+        self.last_dock_window_w = window_rect.width();
+
+        let empty_dock_rect = Rect::from_min_size(window_rect.min, Vec2::ZERO);
+        let mut left_dock_rect = empty_dock_rect;
+        let mut right_dock_rect = empty_dock_rect;
+
+        let scale_slot = |w: f32, sum_desired: f32, solved_total: f32| -> f32 {
+            if sum_desired > 0.0 {
+                w * (solved_total / sum_desired)
+            } else {
+                0.0
+            }
+        };
+
+        if tools_mode == PanelDockMode::DockLeft {
+            let w = scale_slot(tools_w, desired_left, dock_bounds.left_w);
+            left_dock_rect = self.render_docked_panel(
+                ctx,
+                &pal,
+                true,
+                true,
+                egui::Id::new("left_dock"),
+                w,
+                dock_bounds.left_min.min(w),
+                dock_bounds.left_max,
+                reset_panel_state,
+            );
+        }
+        if insp_mode == PanelDockMode::DockLeft {
+            let w = scale_slot(inspector_w, desired_left, dock_bounds.left_w);
+            let r = self.render_docked_panel(
+                ctx,
+                &pal,
+                false,
+                true,
+                egui::Id::new("inspector_dock_left"),
+                w,
+                dock_bounds.left_min.min(w),
+                dock_bounds.left_max,
+                reset_panel_state,
+            );
+            left_dock_rect = if left_dock_rect.width() > 0.0 {
+                left_dock_rect.union(r)
+            } else {
+                r
+            };
+        }
+
+        if insp_mode == PanelDockMode::DockRight {
+            let w = scale_slot(inspector_w, desired_right, dock_bounds.right_w);
+            right_dock_rect = self.render_docked_panel(
+                ctx,
+                &pal,
+                false,
+                false,
+                egui::Id::new("right_dock"),
+                w,
+                dock_bounds.right_min.min(w),
+                dock_bounds.right_max,
+                reset_panel_state,
+            );
+        }
+        if tools_mode == PanelDockMode::DockRight {
+            let w = scale_slot(tools_w, desired_right, dock_bounds.right_w);
+            let r = self.render_docked_panel(
+                ctx,
+                &pal,
+                true,
+                false,
+                egui::Id::new("tools_dock_right"),
+                w,
+                dock_bounds.right_min.min(w),
+                dock_bounds.right_max,
+                reset_panel_state,
+            );
+            right_dock_rect = if right_dock_rect.width() > 0.0 {
+                right_dock_rect.union(r)
+            } else {
+                r
+            };
+        }
+
+        self.last_layout_report.left_dock_rect = left_dock_rect;
+        self.last_layout_report.right_dock_rect = right_dock_rect;
         self.pending_dock_sync = false;
 
         if self.preferences.general.auto_recompute_pbr {
@@ -8242,6 +10477,12 @@ impl PbrBuddyApp {
         }
 
         self.render_center_split(ctx, &pal);
+        if self.tools_panel_dock == PanelDockMode::Floating {
+            self.render_floating_panel(ctx, &pal, true);
+        }
+        if self.inspector_panel_dock == PanelDockMode::Floating {
+            self.render_floating_panel(ctx, &pal, false);
+        }
         self.render_preferences_modal_host(ctx, &pal);
         self.render_controls_modal(ctx, &pal);
         self.render_overview_modal(ctx, &pal);
@@ -8297,6 +10538,8 @@ impl eframe::App for PbrBuddyApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if self.preferences.general.remember_layout {
             self.preferences.general.layout_mode = self.layout_mode;
+            self.preferences.general.tools_panel_dock = self.tools_panel_dock;
+            self.preferences.general.inspector_panel_dock = self.inspector_panel_dock;
             self.preferences.general.left_dock_width = self.left_dock_width;
             self.preferences.general.right_dock_width = self.right_dock_width;
             self.preferences.general.default_split_ratio = self.split_ratio;
@@ -9482,5 +11725,62 @@ mod tests {
                 rep.window_rect
             );
         }
+    }
+
+    #[test]
+    fn side_panels_dock_modes_swap_float_hide_and_resize_persist() {
+        let mut app = PbrBuddyApp::new_for_test();
+        assert_eq!(app.tools_panel_dock, PanelDockMode::DockLeft);
+        assert_eq!(app.inspector_panel_dock, PanelDockMode::DockRight);
+
+        let ctx = egui::Context::default();
+        let step = |app: &mut PbrBuddyApp| {
+            for _ in 0..2 {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)));
+                raw.focused = true;
+                let _ = app.render_frame_with_input_for_test(&ctx, raw);
+            }
+        };
+
+        step(&mut app);
+        let docked_center_w = app.last_layout_report().center_rect.width();
+
+        // Floating both panels expands center viewport and renders cleanly
+        app.set_tools_panel_dock(PanelDockMode::Floating);
+        app.set_inspector_panel_dock(PanelDockMode::Floating);
+        step(&mut app);
+        assert!(app.last_layout_report().center_rect.width() > docked_center_w + 200.0);
+
+        // Swapping and hiding works cleanly
+        app.set_tools_panel_dock(PanelDockMode::DockLeft);
+        app.set_inspector_panel_dock(PanelDockMode::DockRight);
+        app.swap_side_panels();
+        assert_eq!(app.tools_panel_dock, PanelDockMode::DockRight);
+        assert_eq!(app.inspector_panel_dock, PanelDockMode::DockLeft);
+        step(&mut app);
+
+        app.set_tools_panel_dock(PanelDockMode::Hidden);
+        app.set_inspector_panel_dock(PanelDockMode::Hidden);
+        step(&mut app);
+        assert!(app.last_layout_report().center_rect.width() > docked_center_w + 200.0);
+
+        app.reset_dock_layout();
+        assert_eq!(app.tools_panel_dock, PanelDockMode::DockLeft);
+        assert_eq!(app.inspector_panel_dock, PanelDockMode::DockRight);
+        assert!((app.left_dock_width - 220.0).abs() < 1e-3);
+        assert!((app.right_dock_width - 336.0).abs() < 1e-3);
+
+        // Preferences serialization round-trip & legacy fallback
+        let json = serde_json::to_string(&app.preferences.general).unwrap();
+        let parsed: crate::preferences::GeneralPreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.tools_panel_dock, PanelDockMode::DockLeft);
+        assert_eq!(parsed.inspector_panel_dock, PanelDockMode::DockRight);
+
+        let legacy_json = r#"{"default_canvas_size":[128,128]}"#;
+        let legacy: crate::preferences::GeneralPreferences =
+            serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.tools_panel_dock, PanelDockMode::DockLeft);
+        assert_eq!(legacy.inspector_panel_dock, PanelDockMode::DockRight);
     }
 }

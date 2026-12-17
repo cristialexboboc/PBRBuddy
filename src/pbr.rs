@@ -1,6 +1,7 @@
+use crate::math::{lerp, sanitize_f32};
 use crate::types::{
-    ChannelId, ChannelMask, ChannelParams, NormalFilterKernel, NormalKernel, PbrGeneratorOptions,
-    PbrMaps,
+    ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, NormalFilterKernel,
+    NormalKernel, PbrGeneratorOptions, PbrMaps, MAX_COLOR_MASK_RULES,
 };
 
 fn separable_box_blur_f32(
@@ -473,24 +474,153 @@ pub fn downsample_rgba_proxy(
     (out, dst_w, dst_h)
 }
 
-/// Derive all PBR texture channels into a reusable `PbrMaps` buffer, respecting `ChannelMask`
-/// and `PbrGeneratorOptions`.
+#[inline]
+fn smoothstep_unit(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Convert sRGB `[r, g, b]` (`0..=255`) to HSV `[hue_deg in 0.0..360.0, sat in 0.0..=1.0, val in 0.0..=1.0]`.
+pub fn rgb_to_hsv(rgb: [u8; 3]) -> [f32; 3] {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let val = max_c.clamp(0.0, 1.0);
+    let sat = if max_c > 1e-6 {
+        (delta / max_c).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut hue = if delta <= 1e-6 {
+        0.0
+    } else if max_c == r {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if max_c == g {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    hue = hue.rem_euclid(360.0);
+    if hue >= 360.0 {
+        hue = 0.0;
+    }
+    [hue, sat, val]
+}
+
+/// Evaluate a `ColorMaskRule` match weight in `[0.0, 1.0]` for an sRGB `[r, g, b]` pixel.
+///
+/// Returns `0.0` when `!rule.enabled` or `rule.strength <= 0.0`.
+pub fn evaluate_color_rule_weight(rgb: [u8; 3], rule: &ColorMaskRule) -> f32 {
+    if !rule.enabled || !rule.strength.is_finite() || rule.strength <= 0.0 {
+        return 0.0;
+    }
+    let feather = sanitize_f32(rule.feather, 0.25, 0.0, 1.0);
+    match rule.match_space {
+        ColorMatchSpace::HsvRange => {
+            let [px_hue, px_sat, px_val] = rgb_to_hsv(rgb);
+            let [target_hue, _, _] = rgb_to_hsv(rule.target_rgb);
+            let tol = sanitize_f32(rule.tolerance, 24.0, 0.0, 180.0);
+            let min_sat = sanitize_f32(rule.min_saturation, 0.15, 0.0, 1.0);
+            let min_val = sanitize_f32(rule.min_value, 0.10, 0.0, 1.0);
+
+            let raw_dh = (px_hue - target_hue).abs().rem_euclid(360.0);
+            let dh = raw_dh.min(360.0 - raw_dh);
+            let hue_w = if dh <= tol {
+                1.0
+            } else if feather > 1e-6 {
+                let band = feather * 90.0;
+                if dh >= tol + band {
+                    0.0
+                } else {
+                    1.0 - smoothstep_unit(tol, tol + band, dh)
+                }
+            } else {
+                0.0
+            };
+            if hue_w <= 0.0 {
+                return 0.0;
+            }
+
+            let sat_w = if min_sat <= 0.0 || px_sat >= min_sat {
+                1.0
+            } else {
+                let sat_low = (min_sat * 0.5).max(min_sat - 0.1).max(0.0);
+                smoothstep_unit(sat_low, min_sat, px_sat)
+            };
+            if sat_w <= 0.0 {
+                return 0.0;
+            }
+
+            let val_w = if min_val <= 0.0 || px_val >= min_val {
+                1.0
+            } else {
+                let val_low = (min_val * 0.5).max(min_val - 0.1).max(0.0);
+                smoothstep_unit(val_low, min_val, px_val)
+            };
+
+            (hue_w * sat_w * val_w).clamp(0.0, 1.0)
+        }
+        ColorMatchSpace::RgbDistance => {
+            let tol = sanitize_f32(rule.tolerance, 0.2, 0.0, 1.0);
+            let dr = rgb[0] as f32 - rule.target_rgb[0] as f32;
+            let dg = rgb[1] as f32 - rule.target_rgb[1] as f32;
+            let db = rgb[2] as f32 - rule.target_rgb[2] as f32;
+            let max_dist = (3.0f32 * 255.0 * 255.0).sqrt();
+            let d = ((dr * dr + dg * dg + db * db).sqrt() / max_dist).clamp(0.0, 1.0);
+            if d <= tol {
+                1.0
+            } else if feather > 1e-6 {
+                let band = feather * 0.5;
+                if d >= tol + band {
+                    0.0
+                } else {
+                    (1.0 - smoothstep_unit(tol, tol + band, d)).clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Derive all PBR texture channels into a reusable `PbrMaps` buffer, respecting `ChannelMask`,
+/// `PbrGeneratorOptions`, and up to `MAX_COLOR_MASK_RULES` color-mask override rules.
 ///
 /// Computes internal height whenever `mask.height || mask.normal || mask.ao` so disabling `Height`
 /// alone still produces accurate `Normal` and `AO` maps before resetting `height_map` to `0.5`.
-pub fn derive_pbr_maps_into(
+pub fn derive_pbr_maps_with_rules_into(
     diffuse_rgba: &[u8],
     width: u32,
     height: u32,
     params: &ChannelParams,
     options: &PbrGeneratorOptions,
     mask: &ChannelMask,
+    rules: &[ColorMaskRule],
     out: &mut PbrMaps,
 ) {
     let mut p = params.clone();
     p.sanitize_finite();
     let mut opt = options.clone();
     opt.sanitize_finite();
+
+    let mut active_rules: [Option<ColorMaskRule>; MAX_COLOR_MASK_RULES] = [None, None, None, None];
+    let mut active_count = 0usize;
+    for r in rules.iter().take(MAX_COLOR_MASK_RULES) {
+        if r.enabled && r.strength.is_finite() && r.strength > 0.0 {
+            let mut sanitized = r.clone();
+            sanitized.sanitize_finite();
+            if sanitized.strength > 0.0 {
+                active_rules[active_count] = Some(sanitized);
+                active_count += 1;
+            }
+        }
+    }
 
     let count = (width as usize).saturating_mul(height as usize);
     out.width = width;
@@ -731,6 +861,51 @@ pub fn derive_pbr_maps_into(
                 }
             }
         }
+
+        if active_count > 0 {
+            let idx = i * 4;
+            let px_rgb = if idx + 2 < diffuse_rgba.len() {
+                [
+                    diffuse_rgba[idx],
+                    diffuse_rgba[idx + 1],
+                    diffuse_rgba[idx + 2],
+                ]
+            } else {
+                [0, 0, 0]
+            };
+            for rule in active_rules[..active_count].iter().flatten() {
+                let w = evaluate_color_rule_weight(px_rgb, rule);
+                let eff = (w * rule.strength).clamp(0.0, 1.0);
+                if eff <= 0.0 {
+                    continue;
+                }
+                if need_height {
+                    if let Some(ov_h) = rule.height_override {
+                        out.height_map[i] = lerp(out.height_map[i], ov_h, eff).clamp(0.0, 1.0);
+                    }
+                }
+                if mask.roughness {
+                    if let Some(ov_r) = rule.roughness_override {
+                        out.roughness[i] = lerp(out.roughness[i], ov_r, eff).clamp(0.04, 1.0);
+                    }
+                }
+                if mask.metallic {
+                    if let Some(ov_m) = rule.metallic_override {
+                        out.metallic[i] = lerp(out.metallic[i], ov_m, eff).clamp(0.0, 1.0);
+                    }
+                }
+                if mask.emission {
+                    if let Some(ov_e) = rule.emission_override {
+                        let cur = out.emission[i];
+                        out.emission[i] = [
+                            lerp(cur[0], ov_e[0], eff).clamp(0.0, 10.0),
+                            lerp(cur[1], ov_e[1], eff).clamp(0.0, 10.0),
+                            lerp(cur[2], ov_e[2], eff).clamp(0.0, 10.0),
+                        ];
+                    }
+                }
+            }
+        }
     }
 
     // Optional height blur, sharpen & highpass micro-detail before normal/AO
@@ -951,6 +1126,7 @@ pub fn derive_pbr_maps_into(
         );
     }
     if mask.emission {
+        let emi_max = if active_count > 0 { 10.0 } else { 4.0 };
         apply_rgb_blur_sharpen(
             &mut out.emission,
             width,
@@ -959,7 +1135,7 @@ pub fn derive_pbr_maps_into(
             opt.emission_sharpen,
             p.seamless,
             0.0,
-            4.0,
+            emi_max,
         );
     }
 
@@ -992,6 +1168,63 @@ pub fn derive_pbr_maps_into(
     if !mask.height && need_height {
         out.height_map.fill(0.5);
     }
+}
+
+/// Derive all PBR texture channels into a reusable `PbrMaps` buffer, respecting `ChannelMask`
+/// and `PbrGeneratorOptions`.
+pub fn derive_pbr_maps_into(
+    diffuse_rgba: &[u8],
+    width: u32,
+    height: u32,
+    params: &ChannelParams,
+    options: &PbrGeneratorOptions,
+    mask: &ChannelMask,
+    out: &mut PbrMaps,
+) {
+    derive_pbr_maps_with_rules_into(
+        diffuse_rgba,
+        width,
+        height,
+        params,
+        options,
+        mask,
+        &[],
+        out,
+    );
+}
+
+/// Derive all PBR texture channels deterministically with `ColorMaskRule` overrides.
+pub fn derive_pbr_maps_with_rules(
+    diffuse_rgba: &[u8],
+    width: u32,
+    height: u32,
+    params: &ChannelParams,
+    options: &PbrGeneratorOptions,
+    mask: &ChannelMask,
+    rules: &[ColorMaskRule],
+) -> PbrMaps {
+    let mut out = PbrMaps {
+        width,
+        height,
+        diffuse: Vec::new(),
+        height_map: Vec::new(),
+        normal: Vec::new(),
+        roughness: Vec::new(),
+        metallic: Vec::new(),
+        ao: Vec::new(),
+        emission: Vec::new(),
+    };
+    derive_pbr_maps_with_rules_into(
+        diffuse_rgba,
+        width,
+        height,
+        params,
+        options,
+        mask,
+        rules,
+        &mut out,
+    );
+    out
 }
 
 /// Derive all PBR texture channels (Height, Normal, Roughness, Metallic, AO, Emission)

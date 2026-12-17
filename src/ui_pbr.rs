@@ -1,8 +1,10 @@
 use eframe::egui;
 
+use crate::presets::MaterialPreset;
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{
-    ChannelId, ChannelMask, ChannelParams, NormalFilterKernel, NormalKernel, PbrGeneratorOptions,
+    ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, NormalFilterKernel,
+    NormalKernel, PbrGeneratorOptions, ThemeId, MAX_COLOR_MASK_RULES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -12,6 +14,21 @@ pub struct PbrPanelOutcome {
     pub channels_changed: bool,
     pub dragging_slider: bool,
     pub solo_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PbrRulesPanelOutcome {
+    pub base: PbrPanelOutcome,
+    pub rules_changed: bool,
+    pub pick_rule_color_idx: Option<usize>,
+    pub apply_preset: Option<MaterialPreset>,
+    pub save_preset_requested: bool,
+    pub load_preset_requested: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PbrRulesUiState {
+    pub selected_preset_idx: usize,
 }
 
 const MASK_DIFFUSE_NORMAL: ChannelMask = ChannelMask {
@@ -864,6 +881,337 @@ pub fn render_pbr_gen_tab_ex(
     if outcome.options_changed {
         options.sanitize_finite();
     }
+
+    outcome
+}
+
+/// Renders the Material Presets selector, Color-Mask PBR Rules (1–4) editor,
+/// and all standard 7-channel PBR generator controls.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pbr_gen_tab_with_rules(
+    ui: &mut egui::Ui,
+    params: &mut ChannelParams,
+    options: &mut PbrGeneratorOptions,
+    mask: &mut ChannelMask,
+    rules: &mut Vec<ColorMaskRule>,
+    presets: &[MaterialPreset],
+    ui_state: &mut PbrRulesUiState,
+    picking_rule_idx: Option<usize>,
+) -> PbrRulesPanelOutcome {
+    let pal = ThemePalette::for_theme(ThemeId::default());
+    render_pbr_gen_tab_with_rules_ex(
+        ui,
+        params,
+        options,
+        mask,
+        rules,
+        presets,
+        ui_state,
+        picking_rule_idx,
+        None,
+        &pal,
+    )
+}
+
+/// Extended version of `render_pbr_gen_tab_with_rules` accepting optional solo channel binding
+/// and an explicit `ThemePalette`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pbr_gen_tab_with_rules_ex(
+    ui: &mut egui::Ui,
+    params: &mut ChannelParams,
+    options: &mut PbrGeneratorOptions,
+    mask: &mut ChannelMask,
+    rules: &mut Vec<ColorMaskRule>,
+    presets: &[MaterialPreset],
+    ui_state: &mut PbrRulesUiState,
+    picking_rule_idx: Option<usize>,
+    solo: Option<&mut ChannelId>,
+    pal: &ThemePalette,
+) -> PbrRulesPanelOutcome {
+    let mut outcome = PbrRulesPanelOutcome::default();
+
+    // 1. Material Presets
+    vgui_panel_frame(pal, true).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new("MATERIAL PRESETS")
+                .strong()
+                .color(pal.accent),
+        );
+
+        if presets.is_empty() {
+            ui_state.selected_preset_idx = 0;
+        } else if ui_state.selected_preset_idx >= presets.len() {
+            ui_state.selected_preset_idx = 0;
+        }
+
+        let selected_label = presets
+            .get(ui_state.selected_preset_idx)
+            .map(|p| p.name.as_str())
+            .unwrap_or("No Presets");
+
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("pbr_material_preset_combo")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (idx, preset) in presets.iter().enumerate() {
+                        ui.selectable_value(&mut ui_state.selected_preset_idx, idx, &preset.name);
+                    }
+                });
+
+            ui.add_enabled_ui(!presets.is_empty(), |ui| {
+                if vgui_button(ui, "Apply", false, pal).clicked() {
+                    if let Some(p) = presets.get(ui_state.selected_preset_idx) {
+                        outcome.apply_preset = Some(p.clone());
+                    }
+                }
+            });
+            if vgui_button(ui, "Save Preset...", false, pal).clicked() {
+                outcome.save_preset_requested = true;
+            }
+            if vgui_button(ui, "Load Preset...", false, pal).clicked() {
+                outcome.load_preset_requested = true;
+            }
+        });
+
+        if let Some(preset) = presets.get(ui_state.selected_preset_idx) {
+            if !preset.description.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(&preset.description)
+                        .small()
+                        .color(pal.text_muted),
+                );
+            }
+        }
+    });
+    ui.add_space(4.0);
+
+    // 2. Color-Mask PBR Rules (1-4)
+    vgui_panel_frame(pal, true).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "COLOR-MASK PBR RULES ({}/{})",
+                    rules.len().min(MAX_COLOR_MASK_RULES),
+                    MAX_COLOR_MASK_RULES
+                ))
+                .strong()
+                .color(pal.accent),
+            );
+            if rules.len() < MAX_COLOR_MASK_RULES
+                && vgui_button(ui, "+ Add Rule", false, pal).clicked()
+            {
+                rules.push(ColorMaskRule::default());
+                outcome.rules_changed = true;
+            }
+        });
+
+        if rules.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No color-mask rules. Add up to 4 rules to override Metallic, Roughness, Height, or Emission by color.",
+                )
+                .small()
+                .color(pal.text_muted),
+            );
+        }
+
+        let mut remove_idx: Option<usize> = None;
+        for (i, rule) in rules.iter_mut().enumerate().take(MAX_COLOR_MASK_RULES) {
+            ui.add_space(2.0);
+            ui.push_id(("color_mask_rule", i), |ui| {
+                vgui_panel_frame(pal, false).show(ui, |ui| {
+                    let mut edited = false;
+                    let is_picking = picking_rule_idx == Some(i);
+
+                    ui.horizontal_wrapped(|ui| {
+                        edited |= ui.checkbox(&mut rule.enabled, "").changed();
+                        edited |= ui
+                            .add(egui::TextEdit::singleline(&mut rule.name).desired_width(100.0))
+                            .changed();
+                        if vgui_button(ui, "Pick Color", is_picking, pal)
+                            .on_hover_text("Click a pixel in the 2D canvas to sample target color")
+                            .clicked()
+                        {
+                            outcome.pick_rule_color_idx = Some(i);
+                        }
+                        edited |= ui.color_edit_button_srgb(&mut rule.target_rgb).changed();
+                        if vgui_button(ui, "Remove", false, pal).clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+
+                    if is_picking {
+                        ui.label(
+                            egui::RichText::new("Picking color from 2D canvas...")
+                                .small()
+                                .color(pal.accent_bright),
+                        );
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Space:");
+                        if vgui_button(
+                            ui,
+                            "HsvRange",
+                            rule.match_space == ColorMatchSpace::HsvRange,
+                            pal,
+                        )
+                        .clicked()
+                            && rule.match_space != ColorMatchSpace::HsvRange
+                        {
+                            rule.match_space = ColorMatchSpace::HsvRange;
+                            if rule.tolerance <= 1.0 {
+                                rule.tolerance = 24.0;
+                            }
+                            edited = true;
+                        }
+                        if vgui_button(
+                            ui,
+                            "RgbDistance",
+                            rule.match_space == ColorMatchSpace::RgbDistance,
+                            pal,
+                        )
+                        .clicked()
+                            && rule.match_space != ColorMatchSpace::RgbDistance
+                        {
+                            rule.match_space = ColorMatchSpace::RgbDistance;
+                            if rule.tolerance > 1.0 {
+                                rule.tolerance = 0.2;
+                            }
+                            edited = true;
+                        }
+                    });
+
+                    let tol_range = match rule.match_space {
+                        ColorMatchSpace::HsvRange => 0.0..=180.0,
+                        ColorMatchSpace::RgbDistance => 0.0..=1.0,
+                    };
+                    edited |= ui
+                        .add(egui::Slider::new(&mut rule.tolerance, tol_range).text("Tolerance"))
+                        .changed();
+                    edited |= ui
+                        .add(egui::Slider::new(&mut rule.feather, 0.0..=1.0).text("Feather"))
+                        .changed();
+
+                    if rule.match_space == ColorMatchSpace::HsvRange {
+                        edited |= ui
+                            .add(
+                                egui::Slider::new(&mut rule.min_saturation, 0.0..=1.0)
+                                    .text("Min Sat"),
+                            )
+                            .changed();
+                        edited |= ui
+                            .add(egui::Slider::new(&mut rule.min_value, 0.0..=1.0).text("Min Val"))
+                            .changed();
+                    }
+
+                    edited |= ui
+                        .add(egui::Slider::new(&mut rule.strength, 0.0..=1.0).text("Strength"))
+                        .changed();
+
+                    // Optional Overrides
+                    ui.horizontal_wrapped(|ui| {
+                        let mut has_metal = rule.metallic_override.is_some();
+                        if ui.checkbox(&mut has_metal, "Metallic").changed() {
+                            rule.metallic_override = if has_metal { Some(0.5) } else { None };
+                            edited = true;
+                        }
+                        if let Some(ref mut v) = rule.metallic_override {
+                            edited |= ui
+                                .add(egui::Slider::new(v, 0.0..=1.0).text("Metal"))
+                                .changed();
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let mut has_rough = rule.roughness_override.is_some();
+                        if ui.checkbox(&mut has_rough, "Roughness").changed() {
+                            rule.roughness_override = if has_rough { Some(0.5) } else { None };
+                            edited = true;
+                        }
+                        if let Some(ref mut v) = rule.roughness_override {
+                            edited |= ui
+                                .add(egui::Slider::new(v, 0.04..=1.0).text("Rough"))
+                                .changed();
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let mut has_height = rule.height_override.is_some();
+                        if ui.checkbox(&mut has_height, "Height").changed() {
+                            rule.height_override = if has_height { Some(0.5) } else { None };
+                            edited = true;
+                        }
+                        if let Some(ref mut v) = rule.height_override {
+                            edited |= ui
+                                .add(egui::Slider::new(v, 0.0..=1.0).text("Hgt"))
+                                .changed();
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let mut has_emi = rule.emission_override.is_some();
+                        if ui.checkbox(&mut has_emi, "Emission").changed() {
+                            rule.emission_override =
+                                if has_emi { Some([1.0, 1.0, 1.0]) } else { None };
+                            edited = true;
+                        }
+                        if let Some(ref mut emi) = rule.emission_override {
+                            let mut preview = [
+                                emi[0].clamp(0.0, 1.0),
+                                emi[1].clamp(0.0, 1.0),
+                                emi[2].clamp(0.0, 1.0),
+                            ];
+                            if ui.color_edit_button_rgb(&mut preview).changed() {
+                                *emi = preview;
+                                edited = true;
+                            }
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut emi[0])
+                                        .speed(0.05)
+                                        .range(0.0..=10.0)
+                                        .prefix("R "),
+                                )
+                                .changed();
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut emi[1])
+                                        .speed(0.05)
+                                        .range(0.0..=10.0)
+                                        .prefix("G "),
+                                )
+                                .changed();
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut emi[2])
+                                        .speed(0.05)
+                                        .range(0.0..=10.0)
+                                        .prefix("B "),
+                                )
+                                .changed();
+                        }
+                    });
+
+                    if edited {
+                        rule.sanitize_finite();
+                        outcome.rules_changed = true;
+                    }
+                });
+            });
+        }
+
+        if let Some(idx) = remove_idx {
+            if idx < rules.len() {
+                rules.remove(idx);
+                outcome.rules_changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+
+    // 3. Standard PBR generator controls
+    outcome.base = render_pbr_gen_tab_ex(ui, params, options, mask, solo, pal);
 
     outcome
 }

@@ -6,8 +6,8 @@ use eframe::glow::{self, HasContext as _};
 
 use crate::math::Mat4;
 use crate::types::{
-    compute_viewport_metrics, ChannelId, ChannelMask, LightPreset, MeshData, PbrMaps,
-    ProjectionMode, Viewport3DState, ViewportMetrics, ViewportOptions,
+    compute_viewport_metrics, ChannelId, ChannelMask, EnvironmentPreset, LightPreset, MeshData,
+    PbrMaps, ProjectionMode, Viewport3DState, ViewportMetrics, ViewportOptions,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,10 @@ pub struct GlDrawParams {
     pub tiling: f32,
     pub nearest_filter: bool,
     pub show_wireframe: bool,
+    pub env_preset: EnvironmentPreset,
+    pub parallax_enabled: bool,
+    pub parallax_scale: f32,
+    pub parallax_steps: u32,
     pub bg_rgba: [f32; 4],
     pub submeshes: Vec<GlSubMeshMeta>,
 }
@@ -117,6 +121,14 @@ pub fn build_gl_draw_params_ex(
         tiling: viewport.tiling.max(0.01),
         nearest_filter: viewport.nearest_filter,
         show_wireframe: viewport.show_wireframe,
+        env_preset: viewport.env_preset,
+        parallax_enabled: viewport.parallax_enabled,
+        parallax_scale: if viewport.parallax_scale.is_finite() {
+            viewport.parallax_scale.clamp(0.0, 0.15)
+        } else {
+            0.04
+        },
+        parallax_steps: viewport.parallax_steps.clamp(4, 32),
         bg_rgba: [
             bg_rgb[0] as f32 / 255.0,
             bg_rgb[1] as f32 / 255.0,
@@ -452,6 +464,14 @@ uniform int u_is_unlit;
 uniform int u_solo_mode;
 uniform float u_tiling;
 uniform int u_double_sided;
+uniform int u_parallax_enabled;
+uniform float u_parallax_scale;
+uniform int u_parallax_steps;
+uniform vec3 u_sky_top;
+uniform vec3 u_sky_horizon;
+uniform vec3 u_ground_bottom;
+uniform vec3 u_hemi_low;
+uniform vec3 u_hemi_high;
 
 out vec4 frag_color;
 
@@ -489,16 +509,16 @@ vec3 sample_godot_sky(vec3 dir, float rough, float env_rot, vec3 light_dir, vec3
     float sn = sin(env_rot);
     vec3 rd = normalize(vec3(dir.x * cs - dir.z * sn, dir.y, dir.x * sn + dir.z * cs));
 
-    vec3 sky_top = vec3(0.1221, 0.1746, 0.2623);
-    vec3 sky_horizon = vec3(0.3763, 0.3864, 0.4072);
-    vec3 gnd_bottom = vec3(0.0331, 0.0242, 0.0160);
+    vec3 sky_top = u_sky_top;
+    vec3 sky_horizon = u_sky_horizon;
+    vec3 gnd_bottom = u_ground_bottom;
 
     vec3 upper = mix(sky_horizon, sky_top, pow(max(rd.y, 1e-5), 0.15));
     vec3 lower = mix(sky_horizon, gnd_bottom, pow(max(-rd.y, 1e-5), 0.20));
     float upper_sel = step(0.0, rd.y);
     vec3 sharp_sky = mix(lower, upper, upper_sel);
 
-    vec3 hemi_sky = mix(vec3(0.115, 0.112, 0.118), vec3(0.210, 0.245, 0.310), clamp(rd.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 hemi_sky = mix(u_hemi_low, u_hemi_high, clamp(rd.y * 0.5 + 0.5, 0.0, 1.0));
     float az = mix(clamp(0.92 + 0.12 * rd.x + 0.08 * rd.z, 0.78, 1.12), 1.0, rough);
     vec3 sky_col = mix(sharp_sky, hemi_sky, rough * 0.70) * az;
 
@@ -509,7 +529,74 @@ vec3 sample_godot_sky(vec3 dir, float rough, float env_rot, vec3 light_dir, vec3
 }}
 
 void main() {{
+    vec3 raw_n = v_normal;
+    if (u_double_sided != 0 && !gl_FrontFacing) {{
+        raw_n = -raw_n;
+    }}
+    float n_len = length(raw_n);
+    vec3 n = (n_len > 1e-6) ? (raw_n / n_len) : vec3(0.0, 1.0, 0.0);
+
+    vec3 raw_t = v_tangent.xyz - n * dot(n, v_tangent.xyz);
+    float t_len = length(raw_t);
+    vec3 t;
+    if (t_len > 1e-6) {{
+        t = raw_t / t_len;
+    }} else {{
+        vec3 fallback = (abs(n.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        vec3 f_ortho = fallback - n * dot(n, fallback);
+        float f_len = length(f_ortho);
+        t = (f_len > 1e-6) ? (f_ortho / f_len) : vec3(1.0, 0.0, 0.0);
+    }}
+    float hand = (v_tangent.w < 0.0) ? -1.0 : 1.0;
+    vec3 b = cross(n, t) * hand;
+
+    vec3 view_dir;
+    if (u_is_ortho != 0) {{
+        view_dir = u_ortho_view_dir;
+    }} else {{
+        vec3 to_eye = u_eye_pos - v_world_pos;
+        float ve_len = length(to_eye);
+        view_dir = (ve_len > 1e-6) ? (to_eye / ve_len) : u_ortho_view_dir;
+    }}
+
     vec2 uv = v_uv * u_tiling;
+    if (u_parallax_enabled != 0 && u_parallax_scale > 0.0001) {{
+        vec3 view_ts = vec3(dot(view_dir, t), dot(view_dir, b), dot(view_dir, n));
+        float vz = max(view_ts.z, 0.15);
+        int safe_steps = clamp(u_parallax_steps, 1, 32);
+        float layer_depth = 1.0 / float(safe_steps);
+        vec2 p_dir = (view_ts.xy / vz) * u_parallax_scale;
+        vec2 delta_uv = p_dir * layer_depth;
+
+        vec2 cur_uv = uv;
+        float cur_layer = 0.0;
+        float cur_depth = 1.0 - textureLod(u_ormh, cur_uv, 0.0).a;
+        vec2 prev_uv = cur_uv;
+        float prev_layer = 0.0;
+        float prev_depth = cur_depth;
+
+        for (int i = 0; i < 32; i++) {{
+            if (i >= u_parallax_steps) {{
+                break;
+            }}
+            if (cur_layer >= cur_depth) {{
+                break;
+            }}
+            prev_uv = cur_uv;
+            prev_layer = cur_layer;
+            prev_depth = cur_depth;
+            cur_uv -= delta_uv;
+            cur_layer += layer_depth;
+            cur_depth = 1.0 - textureLod(u_ormh, cur_uv, 0.0).a;
+        }}
+
+        float after_depth = cur_depth - cur_layer;
+        float before_depth = prev_depth - prev_layer;
+        float denom = after_depth - before_depth;
+        float weight = (abs(denom) > 1e-5) ? clamp(after_depth / denom, 0.0, 1.0) : 0.0;
+        uv = mix(cur_uv, prev_uv, weight);
+    }}
+
     vec3 diff = texture(u_diffuse, uv).rgb;
     vec3 n_ts = texture(u_normal, uv).xyz * 2.0 - 1.0;
     vec4 ormh = texture(u_ormh, uv);
@@ -547,39 +634,9 @@ void main() {{
         return;
     }}
 
-    vec3 raw_n = v_normal;
-    if (u_double_sided != 0 && !gl_FrontFacing) {{
-        raw_n = -raw_n;
-    }}
-    float n_len = length(raw_n);
-    vec3 n = (n_len > 1e-6) ? (raw_n / n_len) : vec3(0.0, 1.0, 0.0);
-
-    vec3 raw_t = v_tangent.xyz - n * dot(n, v_tangent.xyz);
-    float t_len = length(raw_t);
-    vec3 t;
-    if (t_len > 1e-6) {{
-        t = raw_t / t_len;
-    }} else {{
-        vec3 fallback = (abs(n.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
-        vec3 f_ortho = fallback - n * dot(n, fallback);
-        float f_len = length(f_ortho);
-        t = (f_len > 1e-6) ? (f_ortho / f_len) : vec3(1.0, 0.0, 0.0);
-    }}
-    float hand = (v_tangent.w < 0.0) ? -1.0 : 1.0;
-    vec3 b = cross(n, t) * hand;
-
     vec3 world_n_raw = t * n_ts.x + b * n_ts.y + n * n_ts.z;
     float wn_len = length(world_n_raw);
     vec3 world_n = (wn_len > 1e-6) ? (world_n_raw / wn_len) : n;
-
-    vec3 view_dir;
-    if (u_is_ortho != 0) {{
-        view_dir = u_ortho_view_dir;
-    }} else {{
-        vec3 to_eye = u_eye_pos - v_world_pos;
-        float ve_len = length(to_eye);
-        view_dir = (ve_len > 1e-6) ? (to_eye / ve_len) : u_ortho_view_dir;
-    }}
 
     vec3 albedo_lin = srgb_to_linear(diff);
     vec3 emi_lin = srgb_to_linear(emi);
@@ -831,6 +888,14 @@ struct GlGpuResources {
     u_solo_mode: Option<glow::UniformLocation>,
     u_tiling: Option<glow::UniformLocation>,
     u_double_sided: Option<glow::UniformLocation>,
+    u_parallax_enabled: Option<glow::UniformLocation>,
+    u_parallax_scale: Option<glow::UniformLocation>,
+    u_parallax_steps: Option<glow::UniformLocation>,
+    u_sky_top: Option<glow::UniformLocation>,
+    u_sky_horizon: Option<glow::UniformLocation>,
+    u_ground_bottom: Option<glow::UniformLocation>,
+    u_hemi_low: Option<glow::UniformLocation>,
+    u_hemi_high: Option<glow::UniformLocation>,
 
     wire_program: glow::Program,
     wire_u_mvp: Option<glow::UniformLocation>,
@@ -955,6 +1020,14 @@ impl GlGpuResources {
             u_solo_mode: gl.get_uniform_location(mesh_program, "u_solo_mode"),
             u_tiling: gl.get_uniform_location(mesh_program, "u_tiling"),
             u_double_sided: gl.get_uniform_location(mesh_program, "u_double_sided"),
+            u_parallax_enabled: gl.get_uniform_location(mesh_program, "u_parallax_enabled"),
+            u_parallax_scale: gl.get_uniform_location(mesh_program, "u_parallax_scale"),
+            u_parallax_steps: gl.get_uniform_location(mesh_program, "u_parallax_steps"),
+            u_sky_top: gl.get_uniform_location(mesh_program, "u_sky_top"),
+            u_sky_horizon: gl.get_uniform_location(mesh_program, "u_sky_horizon"),
+            u_ground_bottom: gl.get_uniform_location(mesh_program, "u_ground_bottom"),
+            u_hemi_low: gl.get_uniform_location(mesh_program, "u_hemi_low"),
+            u_hemi_high: gl.get_uniform_location(mesh_program, "u_hemi_high"),
             mesh_program,
 
             wire_u_mvp: gl.get_uniform_location(wire_program, "u_mvp"),
@@ -1437,14 +1510,42 @@ impl Default for GlViewportState {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct GlScreenshotState {
+    pub pending: bool,
+    pub captured: Option<(u32, u32, Vec<u8>)>,
+}
+
 #[derive(Clone, Default)]
 pub struct GlViewportScene {
     state: Arc<Mutex<GlViewportState>>,
+    screenshot: Arc<Mutex<GlScreenshotState>>,
 }
 
 impl GlViewportScene {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn request_screenshot(&self) {
+        let mut ss = self.screenshot.lock().unwrap_or_else(|e| e.into_inner());
+        ss.pending = true;
+        ss.captured = None;
+    }
+
+    pub fn is_screenshot_pending(&self) -> bool {
+        self.screenshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+    }
+
+    pub fn take_captured_screenshot(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.screenshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .captured
+            .take()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1653,6 +1754,13 @@ impl GlViewportScene {
         let vp_px = [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px];
         let clip_px = [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px];
 
+        let capture_screenshot = self
+            .screenshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending;
+        let mut captured_out: Option<(u32, u32, Vec<u8>)> = None;
+
         let saved = unsafe { SavedGlState::capture(gl) };
         let res = unsafe {
             Self::render_gl_inner(
@@ -1666,9 +1774,17 @@ impl GlViewportScene {
                 mesh_version,
                 maps_version,
                 &params,
+                capture_screenshot,
+                &mut captured_out,
             )
         };
         unsafe { saved.restore(gl) };
+
+        if let Some(shot) = captured_out {
+            let mut ss = self.screenshot.lock().unwrap_or_else(|e| e.into_inner());
+            ss.pending = false;
+            ss.captured = Some(shot);
+        }
 
         if let Err(err) = res {
             st.gl_error = Some(err);
@@ -1691,6 +1807,8 @@ impl GlViewportScene {
         mesh_version: u64,
         maps_version: u64,
         params: &GlDrawParams,
+        capture_screenshot: bool,
+        captured_out: &mut Option<(u32, u32, Vec<u8>)>,
     ) -> Result<(), String> {
         if st.gpu.is_none() {
             st.gpu = Some(GlGpuResources::init(gl)?);
@@ -1784,6 +1902,18 @@ impl GlViewportScene {
         gl.uniform_1_i32(gpu.u_is_unlit.as_ref(), if params.is_unlit { 1 } else { 0 });
         gl.uniform_1_i32(gpu.u_solo_mode.as_ref(), params.solo_mode);
         gl.uniform_1_f32(gpu.u_tiling.as_ref(), params.tiling);
+        gl.uniform_1_i32(
+            gpu.u_parallax_enabled.as_ref(),
+            if params.parallax_enabled { 1 } else { 0 },
+        );
+        gl.uniform_1_f32(gpu.u_parallax_scale.as_ref(), params.parallax_scale);
+        gl.uniform_1_i32(gpu.u_parallax_steps.as_ref(), params.parallax_steps as i32);
+        let env_spec = params.env_preset.spec();
+        gl.uniform_3_f32_slice(gpu.u_sky_top.as_ref(), &env_spec.sky_top);
+        gl.uniform_3_f32_slice(gpu.u_sky_horizon.as_ref(), &env_spec.sky_horizon);
+        gl.uniform_3_f32_slice(gpu.u_ground_bottom.as_ref(), &env_spec.ground_bottom);
+        gl.uniform_3_f32_slice(gpu.u_hemi_low.as_ref(), &env_spec.hemi_low);
+        gl.uniform_3_f32_slice(gpu.u_hemi_high.as_ref(), &env_spec.hemi_high);
 
         if params.show_wireframe {
             gl.enable(glow::POLYGON_OFFSET_FILL);
@@ -1832,6 +1962,32 @@ impl GlViewportScene {
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(sub.wire_ebo));
                 gl.draw_elements(glow::LINES, sub.wire_index_count, glow::UNSIGNED_INT, 0);
             }
+        }
+
+        // 2b. Optional GPU readback from offscreen FBO (zero overhead on normal frames)
+        if capture_screenshot && fb_w > 0 && fb_h > 0 {
+            let w = fb_w as usize;
+            let h = fb_h as usize;
+            let row_bytes = w * 4;
+            let mut raw = vec![0u8; row_bytes * h];
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl.read_pixels(
+                0,
+                0,
+                fb_w as i32,
+                fb_h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(raw.as_mut_slice()),
+            );
+            let mut flipped = vec![0u8; raw.len()];
+            for y in 0..h {
+                let src_start = (h - 1 - y) * row_bytes;
+                let dst_start = y * row_bytes;
+                flipped[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&raw[src_start..src_start + row_bytes]);
+            }
+            *captured_out = Some((fb_w, fb_h, flipped));
         }
 
         // 3. Blit offscreen FBO color texture to previous framebuffer over `vp`, scissored to `clip`

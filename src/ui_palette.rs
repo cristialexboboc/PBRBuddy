@@ -29,7 +29,7 @@ fn sample_preview_colors(colors: &[[u8; 3]], max_samples: usize) -> Vec<[u8; 3]>
         .collect()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PaletteUiState {
     pub expanded: bool,
     pub search_query: String,
@@ -41,6 +41,25 @@ pub struct PaletteUiState {
     pub new_tag_input: String,
     pub status_message: Option<String>,
     pub status_is_error: bool,
+    pub extract_color_count: usize,
+}
+
+impl Default for PaletteUiState {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            search_query: String::new(),
+            selected_tags: Vec::new(),
+            edit_swatches_mode: false,
+            selected_swatch: None,
+            rename_active: false,
+            rename_buffer: String::new(),
+            new_tag_input: String::new(),
+            status_message: None,
+            status_is_error: false,
+            extract_color_count: 16,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +68,7 @@ pub struct PaletteUiOutcome {
     pub set_bg: Option<[u8; 4]>,
     pub palette_changed: bool,
     pub dialog_request: Option<DialogRequest>,
+    pub extract_requested: Option<usize>,
 }
 
 impl PaletteUiState {
@@ -597,6 +617,33 @@ pub fn render_palette_panel(
                     }
                 }
             }
+        }
+    });
+
+    if !matches!(ui_state.extract_color_count, 8 | 16 | 32 | 64) {
+        ui_state.extract_color_count = 16;
+    }
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("Extract from Texture:")
+                .small()
+                .color(pal.text_muted),
+        );
+        for count in [8usize, 16, 32, 64] {
+            if vgui_button(
+                ui,
+                &count.to_string(),
+                ui_state.extract_color_count == count,
+                pal,
+            )
+            .clicked()
+            {
+                ui_state.extract_color_count = count;
+            }
+        }
+        if vgui_button(ui, "Extract", false, pal).clicked() {
+            outcome.extract_requested = Some(ui_state.extract_color_count);
         }
     });
 

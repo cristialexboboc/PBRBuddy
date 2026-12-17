@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::math::sanitize_f32;
 use crate::palette::PaletteLibrary;
 use crate::types::{
-    ChannelMask, ChannelParams, ControlBindings, ExportOptions, ExtendedFilterOptions, LayerStack,
-    PbrGeneratorOptions, RetroFilterSettings, TabletSettings, ThemeId, Viewport3DState,
+    ChannelMask, ChannelParams, ColorMaskRule, ControlBindings, ExportOptions, ExportTargetKind,
+    ExtendedFilterOptions, LayerStack, PbrGeneratorOptions, RetroFilterSettings, TabletSettings,
+    ThemeId, Viewport3DState, MAX_COLOR_MASK_RULES,
 };
 
 pub const PBRB_MAGIC: &[u8; 8] = b"PBRB0001";
@@ -43,6 +44,16 @@ pub struct PbrProject {
     pub export_options: ExportOptions,
     #[serde(default)]
     pub locked_alpha_layer_ids: BTreeSet<u64>,
+    #[serde(default)]
+    pub color_mask_rules: Vec<ColorMaskRule>,
+    #[serde(default)]
+    pub last_export_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub last_export_target: Option<ExportTargetKind>,
+    #[serde(default)]
+    pub watched_base_image: Option<PathBuf>,
+    #[serde(default)]
+    pub watch_base_image_enabled: bool,
 }
 
 impl Default for PbrProject {
@@ -66,6 +77,11 @@ impl Default for PbrProject {
             extended_filters: ExtendedFilterOptions::default(),
             export_options: ExportOptions::default(),
             locked_alpha_layer_ids: BTreeSet::new(),
+            color_mask_rules: Vec::new(),
+            last_export_dir: None,
+            last_export_target: None,
+            watched_base_image: None,
+            watch_base_image_enabled: false,
         }
     }
 }
@@ -92,6 +108,7 @@ impl PbrProject {
         self.retro_filters.sanitize_finite();
         self.viewport.sanitize_finite();
         self.tablet.sanitize_finite();
+        self.controls.fill_missing_defaults();
         self.layers.width = self.layers.width.max(1);
         self.layers.height = self.layers.height.max(1);
         if self.layers.layers.is_empty() {
@@ -116,6 +133,12 @@ impl PbrProject {
         let valid_ids: BTreeSet<u64> = self.layers.layers.iter().map(|l| l.id).collect();
         self.locked_alpha_layer_ids
             .retain(|id| valid_ids.contains(id));
+        if self.color_mask_rules.len() > MAX_COLOR_MASK_RULES {
+            self.color_mask_rules.truncate(MAX_COLOR_MASK_RULES);
+        }
+        for rule in &mut self.color_mask_rules {
+            rule.sanitize_finite();
+        }
     }
 }
 
@@ -304,5 +327,65 @@ mod tests {
         assert_eq!(loaded.name, "clamped_v2");
         assert_eq!(loaded.layers.selected_index, 0);
         assert!(loaded.layers.selected_layer().is_some());
+    }
+
+    #[test]
+    fn pbr_project_new_fields_truncate_sanitize_and_preserve_legacy_json() {
+        let mut proj = PbrProject::default();
+        assert!(proj.color_mask_rules.is_empty());
+        assert!(proj.last_export_dir.is_none());
+        assert!(proj.last_export_target.is_none());
+        assert!(proj.watched_base_image.is_none());
+        assert!(!proj.watch_base_image_enabled);
+
+        // Legacy JSON missing new fields deserializes cleanly
+        let mut val = serde_json::to_value(&proj).expect("to_value");
+        let obj = val.as_object_mut().expect("object");
+        obj.remove("color_mask_rules");
+        obj.remove("last_export_dir");
+        obj.remove("last_export_target");
+        obj.remove("watched_base_image");
+        obj.remove("watch_base_image_enabled");
+        let legacy_loaded: PbrProject = serde_json::from_value(val).expect("legacy deserialize");
+        assert!(legacy_loaded.color_mask_rules.is_empty());
+        assert!(!legacy_loaded.watch_base_image_enabled);
+
+        // Truncates > MAX_COLOR_MASK_RULES and sanitizes rule floats
+        for i in 0..6 {
+            let mut r = ColorMaskRule::default();
+            r.name = format!("Rule {i}");
+            r.emission_override = Some([42.0, 1.0, 0.0]);
+            proj.color_mask_rules.push(r);
+        }
+        proj.last_export_dir = Some(PathBuf::from("exports"));
+        proj.last_export_target = Some(ExportTargetKind::GodotTres);
+        proj.watched_base_image = Some(PathBuf::from("base.png"));
+        proj.watch_base_image_enabled = true;
+        proj.viewport.env_preset = crate::types::EnvironmentPreset::DarkDungeon;
+        proj.viewport.parallax_enabled = true;
+        proj.export_options.pack_template = Some(crate::types::ChannelPackTemplate::default());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("upgraded.pbrb");
+        save_project(&path, &proj).expect("save upgraded");
+        let loaded = load_project(&path).expect("load upgraded");
+        assert_eq!(loaded.color_mask_rules.len(), MAX_COLOR_MASK_RULES);
+        assert_eq!(
+            loaded.color_mask_rules[0].emission_override,
+            Some([10.0, 1.0, 0.0])
+        );
+        assert_eq!(loaded.last_export_dir, Some(PathBuf::from("exports")));
+        assert_eq!(
+            loaded.last_export_target,
+            Some(ExportTargetKind::GodotTres)
+        );
+        assert_eq!(loaded.watched_base_image, Some(PathBuf::from("base.png")));
+        assert!(loaded.watch_base_image_enabled);
+        assert_eq!(
+            loaded.viewport.env_preset,
+            crate::types::EnvironmentPreset::DarkDungeon
+        );
+        assert!(loaded.viewport.parallax_enabled);
+        assert!(loaded.export_options.pack_template.is_some());
     }
 }

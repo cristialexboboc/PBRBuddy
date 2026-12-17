@@ -4,11 +4,12 @@ use std::hash::{Hash, Hasher};
 use crate::filters::{apply_retro_filters, resize_rgba};
 use crate::history::{notify_layer_mutated, read_buffer_epochs};
 use crate::math::{clamp, lerp};
-use crate::pbr::{apply_channel_mask_neutral, derive_pbr_maps_ex};
+use crate::pbr::{apply_channel_mask_neutral, derive_pbr_maps_with_rules};
 use crate::types::{
     BaseChannelOverrides, BlendMode, BrushAlpha, BrushTool, ChannelId, ChannelMask, ChannelParams,
-    ImportedScene, Layer, LayerKind, LayerStack, NormalKernel, PaintMaterial, PbrGeneratorOptions,
-    PbrMaps, ResizeFilter, RetroFilterSettings, TabletSettings,
+    ColorMaskRule, ColorMatchSpace, ImportedScene, Layer, LayerKind, LayerStack, NormalKernel,
+    PaintMaterial, PbrGeneratorOptions, PbrMaps, ResizeFilter, RetroFilterSettings, TabletSettings,
+    MAX_COLOR_MASK_RULES,
 };
 
 #[inline]
@@ -187,6 +188,33 @@ fn hash_pbr_options(options: &PbrGeneratorOptions) -> u64 {
     hasher.finish()
 }
 
+pub fn hash_color_rules(rules: &[ColorMaskRule]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let capped = &rules[..rules.len().min(MAX_COLOR_MASK_RULES)];
+    capped.len().hash(&mut hasher);
+    for r in capped {
+        r.enabled.hash(&mut hasher);
+        let space_tag: u8 = match r.match_space {
+            ColorMatchSpace::HsvRange => 0,
+            ColorMatchSpace::RgbDistance => 1,
+        };
+        space_tag.hash(&mut hasher);
+        r.target_rgb.hash(&mut hasher);
+        r.tolerance.to_bits().hash(&mut hasher);
+        r.feather.to_bits().hash(&mut hasher);
+        r.min_saturation.to_bits().hash(&mut hasher);
+        r.min_value.to_bits().hash(&mut hasher);
+        r.metallic_override.map(f32::to_bits).hash(&mut hasher);
+        r.roughness_override.map(f32::to_bits).hash(&mut hasher);
+        r.height_override.map(f32::to_bits).hash(&mut hasher);
+        r.emission_override
+            .map(|e| [e[0].to_bits(), e[1].to_bits(), e[2].to_bits()])
+            .hash(&mut hasher);
+        r.strength.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn layer_cache_key_sig(layer: &Layer) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let rgba_ptr = layer.rgba.as_ptr() as usize;
@@ -242,6 +270,7 @@ struct CachedBasePbr {
     layer_sig: u64,
     params_hash: u64,
     options_hash: u64,
+    rules_hash: u64,
     maps: PbrMaps,
 }
 
@@ -252,6 +281,7 @@ struct CachedLowerStack {
     selected_index: usize,
     params_hash: u64,
     options_hash: u64,
+    rules_hash: u64,
     lower_sigs: Vec<u64>,
     maps: PbrMaps,
 }
@@ -401,6 +431,9 @@ fn dab_weight_ex(
     hardness: f32,
     alpha_rotation_rad: f32,
 ) -> f32 {
+    if tool == BrushTool::SelectRect {
+        return 0.0;
+    }
     let hard = if hardness.is_finite() {
         hardness.clamp(0.05, 1.0)
     } else {
@@ -462,7 +495,10 @@ fn dab_weight_ex(
                 let base = clamp(1.0 - norm * 0.5, 0.2, 1.0);
                 base.powf(1.0 + 1.5 * (1.0 - hard))
             }
-            BrushTool::FloodFill | BrushTool::Eyedropper | BrushTool::Gradient => 0.0,
+            BrushTool::FloodFill
+            | BrushTool::Eyedropper
+            | BrushTool::Gradient
+            | BrushTool::SelectRect => 0.0,
             _ => 1.0,
         };
     }
@@ -492,14 +528,18 @@ fn dab_weight_ex(
         | BrushTool::Line
         | BrushTool::Rect
         | BrushTool::Ellipse
-        | BrushTool::Smudge => {
+        | BrushTool::Smudge
+        | BrushTool::CloneStamp => {
             if dist <= radius + 0.5 {
                 1.0
             } else {
                 0.0
             }
         }
-        BrushTool::FloodFill | BrushTool::Eyedropper | BrushTool::Gradient => 0.0,
+        BrushTool::FloodFill
+        | BrushTool::Eyedropper
+        | BrushTool::Gradient
+        | BrushTool::SelectRect => 0.0,
     }
 }
 
@@ -521,6 +561,7 @@ fn derive_base_layer_maps(
     h: u32,
     params: &ChannelParams,
     options: &PbrGeneratorOptions,
+    rules: &[ColorMaskRule],
 ) -> PbrMaps {
     let count = (w as usize).saturating_mul(h as usize);
     let fitted_rgba;
@@ -530,7 +571,8 @@ fn derive_base_layer_maps(
         fitted_rgba = fit_rgba_to_size(layer.rgba.clone(), w, h, ResizeFilter::Nearest);
         &fitted_rgba
     };
-    let mut derived = derive_pbr_maps_ex(src_rgba, w, h, params, options);
+    let mut derived =
+        derive_pbr_maps_with_rules(src_rgba, w, h, params, options, &ChannelMask::all(), rules);
     if let Some(ov) = &layer.base_overrides {
         let mut opt = options.clone();
         opt.sanitize_finite();
@@ -652,6 +694,7 @@ fn derive_base_layer_maps(
     derived
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_or_derive_base<'a>(
     cache: &'a mut CompositeCache,
     layer: &Layer,
@@ -659,8 +702,10 @@ fn get_or_derive_base<'a>(
     h: u32,
     params: &ChannelParams,
     options: &PbrGeneratorOptions,
+    rules: &[ColorMaskRule],
     params_hash: u64,
     options_hash: u64,
+    rules_hash: u64,
 ) -> &'a PbrMaps {
     let layer_sig = layer_cache_key_sig(layer);
     let hit = cache.base_layers.get(&layer.id).is_some_and(|c| {
@@ -669,9 +714,10 @@ fn get_or_derive_base<'a>(
             && c.layer_sig == layer_sig
             && c.params_hash == params_hash
             && c.options_hash == options_hash
+            && c.rules_hash == rules_hash
     });
     if !hit {
-        let maps = derive_base_layer_maps(layer, w, h, params, options);
+        let maps = derive_base_layer_maps(layer, w, h, params, options, rules);
         cache.base_layers.insert(
             layer.id,
             CachedBasePbr {
@@ -680,6 +726,7 @@ fn get_or_derive_base<'a>(
                 layer_sig,
                 params_hash,
                 options_hash,
+                rules_hash,
                 maps,
             },
         );
@@ -1515,14 +1562,401 @@ impl LayerStack {
         let Some(layer) = self.layers.get(self.selected_index) else {
             return false;
         };
-        if tool == BrushTool::Eyedropper {
+        if tool == BrushTool::Eyedropper || tool == BrushTool::SelectRect {
             return false;
         }
         if edit_mask || tool == BrushTool::Mask {
             layer.mask.is_some()
+        } else if tool == BrushTool::CloneStamp {
+            matches!(layer.kind, LayerKind::Base | LayerKind::Paint)
         } else {
             layer.kind == LayerKind::Paint
         }
+    }
+
+    pub fn offset_canvas(&mut self, dx: i32, dy: i32) -> bool {
+        if self.width == 0 || self.height == 0 || self.layers.is_empty() {
+            return false;
+        }
+        let w = self.width;
+        let h = self.height;
+        let count = (w as usize).saturating_mul(h as usize);
+        let expected_rgba = count.saturating_mul(4);
+        let eff_dx = (dx as i64).rem_euclid(w as i64);
+        let eff_dy = (dy as i64).rem_euclid(h as i64);
+        if eff_dx == 0 && eff_dy == 0 {
+            return false;
+        }
+
+        let mut any_mutated = false;
+        for layer in &mut self.layers {
+            let mut layer_mutated = false;
+            if matches!(layer.kind, LayerKind::Base | LayerKind::Paint) {
+                if layer.rgba.len() != expected_rgba {
+                    layer.rgba = fit_rgba_to_size(
+                        std::mem::take(&mut layer.rgba),
+                        w,
+                        h,
+                        ResizeFilter::Nearest,
+                    );
+                }
+                if layer.rgba.len() == expected_rgba {
+                    layer.rgba = shift_pixel_buffer(&layer.rgba, w, h, 4, dx, dy);
+                    layer_mutated = true;
+                }
+            }
+            if let Some(mask) = &mut layer.mask {
+                if mask.len() == count {
+                    *mask = shift_pixel_buffer(mask, w, h, 1, dx, dy);
+                    layer_mutated = true;
+                }
+            }
+            if let Some(ov) = &mut layer.base_overrides {
+                if let Some(buf) = &mut ov.height {
+                    if buf.len() == expected_rgba {
+                        *buf = shift_pixel_buffer(buf, w, h, 4, dx, dy);
+                        layer_mutated = true;
+                    }
+                }
+                if let Some(buf) = &mut ov.normal {
+                    if buf.len() == expected_rgba {
+                        *buf = shift_pixel_buffer(buf, w, h, 4, dx, dy);
+                        layer_mutated = true;
+                    }
+                }
+                if let Some(buf) = &mut ov.orm {
+                    if buf.len() == expected_rgba {
+                        *buf = shift_pixel_buffer(buf, w, h, 4, dx, dy);
+                        layer_mutated = true;
+                    }
+                }
+                if let Some(buf) = &mut ov.emission {
+                    if buf.len() == expected_rgba {
+                        *buf = shift_pixel_buffer(buf, w, h, 4, dx, dy);
+                        layer_mutated = true;
+                    }
+                }
+            }
+            if layer_mutated {
+                notify_layer_mutated(layer);
+                any_mutated = true;
+            }
+        }
+        any_mutated
+    }
+
+    pub fn offset_half_canvas(&mut self) -> bool {
+        self.offset_canvas((self.width / 2) as i32, (self.height / 2) as i32)
+    }
+
+    pub fn unoffset_half_canvas(&mut self) -> bool {
+        self.offset_canvas(-((self.width / 2) as i32), -((self.height / 2) as i32))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_stamp_dab(
+        &mut self,
+        src_snapshot: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        src_x: f32,
+        src_y: f32,
+        size: f32,
+        hardness: f32,
+        opacity: f32,
+        seamless: bool,
+        edit_mask: bool,
+        lock_alpha: bool,
+    ) -> Option<[u32; 4]> {
+        if !self.can_mutate_selected(edit_mask, BrushTool::CloneStamp) {
+            return None;
+        }
+        if self.width == 0
+            || self.height == 0
+            || !dst_x.is_finite()
+            || !dst_y.is_finite()
+            || !src_x.is_finite()
+            || !src_y.is_finite()
+            || !size.is_finite()
+            || !opacity.is_finite()
+        {
+            return None;
+        }
+        let eff_opacity = opacity.clamp(0.0, 1.0);
+        if eff_opacity <= 0.0 {
+            return None;
+        }
+        let eff_size = size.clamp(1.0, 512.0);
+        let hard = if hardness.is_finite() {
+            hardness.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let shape_tool = if hard >= 0.999 {
+            BrushTool::CloneStamp
+        } else {
+            BrushTool::Soft
+        };
+
+        let w = self.width as i64;
+        let h = self.height as i64;
+        let w_u = self.width as usize;
+        let expected_mask = w_u.saturating_mul(self.height as usize);
+        let expected_rgba = expected_mask.saturating_mul(4);
+
+        let radius = ((eff_size - 1.0) * 0.5).max(0.0);
+        let r_ceil = radius.ceil() as i32;
+        let dst_cx = dst_x.round() as i64;
+        let dst_cy = dst_y.round() as i64;
+        let src_cx = src_x.round() as i64;
+        let src_cy = src_y.round() as i64;
+
+        let layer = &mut self.layers[self.selected_index];
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut mutated = false;
+
+        if edit_mask {
+            let src_is_rgba = src_snapshot.len() >= expected_rgba;
+            let src_is_mask = src_snapshot.len() >= expected_mask;
+            if !src_is_rgba && !src_is_mask {
+                return None;
+            }
+            let mask = layer.mask.as_mut()?;
+            if mask.len() < expected_mask {
+                mask.resize(expected_mask, 255);
+            }
+            for dy in -r_ceil..=r_ceil {
+                for dx in -r_ceil..=r_ceil {
+                    let shape_w =
+                        dab_weight_ex(dx, dy, r_ceil, radius, eff_size, shape_tool, None, hard, 0.0);
+                    if shape_w <= 0.0 {
+                        continue;
+                    }
+                    let (dpx, dpy) = if seamless {
+                        (
+                            (dst_cx + dx as i64).rem_euclid(w) as usize,
+                            (dst_cy + dy as i64).rem_euclid(h) as usize,
+                        )
+                    } else {
+                        let tx = dst_cx + dx as i64;
+                        let ty = dst_cy + dy as i64;
+                        if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                            continue;
+                        }
+                        (tx as usize, ty as usize)
+                    };
+                    let (spx, spy) = if seamless {
+                        (
+                            (src_cx + dx as i64).rem_euclid(w) as usize,
+                            (src_cy + dy as i64).rem_euclid(h) as usize,
+                        )
+                    } else {
+                        let tx = src_cx + dx as i64;
+                        let ty = src_cy + dy as i64;
+                        if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                            continue;
+                        }
+                        (tx as usize, ty as usize)
+                    };
+
+                    let target = if src_is_rgba {
+                        let sp = (spy * w_u + spx) * 4;
+                        let luma = 0.299 * src_snapshot[sp] as f32
+                            + 0.587 * src_snapshot[sp + 1] as f32
+                            + 0.114 * src_snapshot[sp + 2] as f32;
+                        luma * (src_snapshot[sp + 3] as f32 / 255.0)
+                    } else {
+                        src_snapshot[spy * w_u + spx] as f32
+                    };
+                    let idx = dpy * w_u + dpx;
+                    let a = clamp(eff_opacity * shape_w, 0.0, 1.0);
+                    mask[idx] = clamp(lerp(mask[idx] as f32, target, a), 0.0, 255.0).round() as u8;
+                    min_x = min_x.min(dpx as u32);
+                    min_y = min_y.min(dpy as u32);
+                    max_x = max_x.max(dpx as u32);
+                    max_y = max_y.max(dpy as u32);
+                    mutated = true;
+                }
+            }
+            if mutated {
+                notify_layer_mutated(layer);
+                return Some([min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]);
+            }
+            return None;
+        }
+
+        if src_snapshot.len() < expected_rgba {
+            return None;
+        }
+        if layer.rgba.len() < expected_rgba {
+            layer.rgba.resize(expected_rgba, 0);
+        }
+
+        for dy in -r_ceil..=r_ceil {
+            for dx in -r_ceil..=r_ceil {
+                let shape_w =
+                    dab_weight_ex(dx, dy, r_ceil, radius, eff_size, shape_tool, None, hard, 0.0);
+                if shape_w <= 0.0 {
+                    continue;
+                }
+                let (dpx, dpy) = if seamless {
+                    (
+                        (dst_cx + dx as i64).rem_euclid(w) as usize,
+                        (dst_cy + dy as i64).rem_euclid(h) as usize,
+                    )
+                } else {
+                    let tx = dst_cx + dx as i64;
+                    let ty = dst_cy + dy as i64;
+                    if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                        continue;
+                    }
+                    (tx as usize, ty as usize)
+                };
+                let (spx, spy) = if seamless {
+                    (
+                        (src_cx + dx as i64).rem_euclid(w) as usize,
+                        (src_cy + dy as i64).rem_euclid(h) as usize,
+                    )
+                } else {
+                    let tx = src_cx + dx as i64;
+                    let ty = src_cy + dy as i64;
+                    if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                        continue;
+                    }
+                    (tx as usize, ty as usize)
+                };
+
+                let sp = (spy * w_u + spx) * 4;
+                let src_r = src_snapshot[sp] as f32 / 255.0;
+                let src_g = src_snapshot[sp + 1] as f32 / 255.0;
+                let src_b = src_snapshot[sp + 2] as f32 / 255.0;
+                let src_a = clamp(
+                    (src_snapshot[sp + 3] as f32 / 255.0) * eff_opacity * shape_w,
+                    0.0,
+                    1.0,
+                );
+                if src_a <= 0.0 {
+                    continue;
+                }
+
+                let p = (dpy * w_u + dpx) * 4;
+                if lock_alpha {
+                    if layer.rgba[p + 3] == 0 {
+                        continue;
+                    }
+                    let dst_r = layer.rgba[p] as f32 / 255.0;
+                    let dst_g = layer.rgba[p + 1] as f32 / 255.0;
+                    let dst_b = layer.rgba[p + 2] as f32 / 255.0;
+                    layer.rgba[p] = (clamp(lerp(dst_r, src_r, src_a), 0.0, 1.0) * 255.0).round() as u8;
+                    layer.rgba[p + 1] =
+                        (clamp(lerp(dst_g, src_g, src_a), 0.0, 1.0) * 255.0).round() as u8;
+                    layer.rgba[p + 2] =
+                        (clamp(lerp(dst_b, src_b, src_a), 0.0, 1.0) * 255.0).round() as u8;
+                } else {
+                    let dst_a = layer.rgba[p + 3] as f32 / 255.0;
+                    let out_a = src_a + dst_a * (1.0 - src_a);
+                    if out_a > 1e-6 {
+                        let dst_r = layer.rgba[p] as f32 / 255.0;
+                        let dst_g = layer.rgba[p + 1] as f32 / 255.0;
+                        let dst_b = layer.rgba[p + 2] as f32 / 255.0;
+                        let inv = 1.0 - src_a;
+                        let out_r = (src_r * src_a + dst_r * dst_a * inv) / out_a;
+                        let out_g = (src_g * src_a + dst_g * dst_a * inv) / out_a;
+                        let out_b = (src_b * src_a + dst_b * dst_a * inv) / out_a;
+                        layer.rgba[p] = (clamp(out_r, 0.0, 1.0) * 255.0).round() as u8;
+                        layer.rgba[p + 1] = (clamp(out_g, 0.0, 1.0) * 255.0).round() as u8;
+                        layer.rgba[p + 2] = (clamp(out_b, 0.0, 1.0) * 255.0).round() as u8;
+                        layer.rgba[p + 3] = (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                min_x = min_x.min(dpx as u32);
+                min_y = min_y.min(dpy as u32);
+                max_x = max_x.max(dpx as u32);
+                max_y = max_y.max(dpy as u32);
+                mutated = true;
+            }
+        }
+
+        if mutated {
+            notify_layer_mutated(layer);
+            Some([min_x, min_y, max_x - min_x + 1, max_y - min_y + 1])
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_stamp_stroke(
+        &mut self,
+        src_snapshot: &[u8],
+        points: &[[f32; 2]],
+        src_start_x: f32,
+        src_start_y: f32,
+        size: f32,
+        hardness: f32,
+        opacity: f32,
+        seamless: bool,
+        edit_mask: bool,
+        lock_alpha: bool,
+    ) -> Option<[u32; 4]> {
+        if points.is_empty()
+            || !self.can_mutate_selected(edit_mask, BrushTool::CloneStamp)
+            || !src_start_x.is_finite()
+            || !src_start_y.is_finite()
+            || !size.is_finite()
+            || points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite())
+        {
+            return None;
+        }
+        let eff_size = size.clamp(1.0, 512.0);
+        let offset_x = src_start_x - points[0][0];
+        let offset_y = src_start_y - points[0][1];
+        let mut dirty = self.clone_stamp_dab(
+            src_snapshot,
+            points[0][0],
+            points[0][1],
+            src_start_x,
+            src_start_y,
+            eff_size,
+            hardness,
+            opacity,
+            seamless,
+            edit_mask,
+            lock_alpha,
+        );
+        let mut prev = points[0];
+        let step_len = (eff_size * 0.25).clamp(0.5, 2.0);
+        for &next in points.iter().skip(1) {
+            let dist = ((next[0] - prev[0]).powi(2) + (next[1] - prev[1]).powi(2)).sqrt();
+            if !dist.is_finite() {
+                return dirty;
+            }
+            let steps = ((dist / step_len).ceil().max(1.0) as usize).min(16384);
+            for s in 1..=steps {
+                let t = s as f32 / steps as f32;
+                let ix = lerp(prev[0], next[0], t);
+                let iy = lerp(prev[1], next[1], t);
+                let d = self.clone_stamp_dab(
+                    src_snapshot,
+                    ix,
+                    iy,
+                    ix + offset_x,
+                    iy + offset_y,
+                    eff_size,
+                    hardness,
+                    opacity,
+                    seamless,
+                    edit_mask,
+                    lock_alpha,
+                );
+                dirty = union_rect(dirty, d);
+            }
+            prev = next;
+        }
+        dirty
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3089,12 +3523,15 @@ impl LayerStack {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_layer_range_full(
         &self,
         start_idx: usize,
         end_idx: usize,
         params: &ChannelParams,
         options: &PbrGeneratorOptions,
+        rules: &[ColorMaskRule],
+        rules_hash: u64,
         cache: &mut CompositeCache,
         out: &mut PbrMaps,
     ) {
@@ -3122,8 +3559,10 @@ impl LayerStack {
                         h,
                         params,
                         options,
+                        rules,
                         params_hash,
                         options_hash,
+                        rules_hash,
                     );
                     let src_alpha = &layer.rgba;
                     let has_matching_rgba = src_alpha.len() == count * 4;
@@ -3239,7 +3678,15 @@ impl LayerStack {
                         } else {
                             resize_rgba(&filtered_diffuse, fw, fh, w, h, settings.resize_filter, true)
                         };
-                    let derived = derive_pbr_maps_ex(&fitted_diffuse, w, h, params, options);
+                    let derived = derive_pbr_maps_with_rules(
+                        &fitted_diffuse,
+                        w,
+                        h,
+                        params,
+                        options,
+                        &ChannelMask::all(),
+                        rules,
+                    );
                     for i in 0..count {
                         let mask_w = layer
                             .mask
@@ -3274,6 +3721,26 @@ impl LayerStack {
         cache: &mut CompositeCache,
         out: &mut PbrMaps,
     ) {
+        self.composite_with_cache_with_rules_into(
+            params,
+            options,
+            material_mask,
+            &[],
+            cache,
+            out,
+        );
+    }
+
+    /// Full stack composite with `ColorMaskRule` overrides using `CompositeCache`.
+    pub fn composite_with_cache_with_rules_into(
+        &self,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        material_mask: &ChannelMask,
+        rules: &[ColorMaskRule],
+        cache: &mut CompositeCache,
+        out: &mut PbrMaps,
+    ) {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 {
@@ -3294,6 +3761,7 @@ impl LayerStack {
         let split_idx = self.selected_index.min(self.layers.len());
         let params_hash = hash_channel_params(params);
         let options_hash = hash_pbr_options(options);
+        let rules_hash = hash_color_rules(rules);
         let lower_sigs: Vec<u64> = self.layers[..split_idx]
             .iter()
             .map(layer_cache_key_sig)
@@ -3305,6 +3773,7 @@ impl LayerStack {
                 && c.selected_index == split_idx
                 && c.params_hash == params_hash
                 && c.options_hash == options_hash
+                && c.rules_hash == rules_hash
                 && c.lower_sigs == lower_sigs
         });
 
@@ -3313,7 +3782,16 @@ impl LayerStack {
                 copy_pbr_maps_into(out, &c.maps);
             }
         } else {
-            self.apply_layer_range_full(0, split_idx, params, options, cache, out);
+            self.apply_layer_range_full(
+                0,
+                split_idx,
+                params,
+                options,
+                rules,
+                rules_hash,
+                cache,
+                out,
+            );
             let mut lower_maps = cache
                 .lower_stack
                 .take()
@@ -3326,12 +3804,22 @@ impl LayerStack {
                 selected_index: split_idx,
                 params_hash,
                 options_hash,
+                rules_hash,
                 lower_sigs,
                 maps: lower_maps,
             });
         }
 
-        self.apply_layer_range_full(split_idx, self.layers.len(), params, options, cache, out);
+        self.apply_layer_range_full(
+            split_idx,
+            self.layers.len(),
+            params,
+            options,
+            rules,
+            rules_hash,
+            cache,
+            out,
+        );
         apply_channel_mask_neutral(out, material_mask);
     }
 
@@ -3350,10 +3838,40 @@ impl LayerStack {
         cache: &mut CompositeCache,
         out: &mut PbrMaps,
     ) -> [u32; 4] {
+        self.composite_rect_with_rules_into(
+            params,
+            options,
+            material_mask,
+            &[],
+            dirty_rect,
+            cache,
+            out,
+        )
+    }
+
+    /// Dirty-rect incremental composite with `ColorMaskRule` overrides using `CompositeCache`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_rect_with_rules_into(
+        &self,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        material_mask: &ChannelMask,
+        rules: &[ColorMaskRule],
+        dirty_rect: [u32; 4],
+        cache: &mut CompositeCache,
+        out: &mut PbrMaps,
+    ) -> [u32; 4] {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 {
-            self.composite_with_cache_into(params, options, material_mask, cache, out);
+            self.composite_with_cache_with_rules_into(
+                params,
+                options,
+                material_mask,
+                rules,
+                cache,
+                out,
+            );
             return [0, 0, 0, 0];
         }
         let count = (w as usize).saturating_mul(h as usize);
@@ -3375,6 +3893,7 @@ impl LayerStack {
 
         let params_hash = hash_channel_params(params);
         let options_hash = hash_pbr_options(options);
+        let rules_hash = hash_color_rules(rules);
         let lower_sigs: Vec<u64> = self.layers[..split_idx]
             .iter()
             .map(layer_cache_key_sig)
@@ -3386,6 +3905,7 @@ impl LayerStack {
                 && c.selected_index == split_idx
                 && c.params_hash == params_hash
                 && c.options_hash == options_hash
+                && c.rules_hash == rules_hash
                 && c.lower_sigs == lower_sigs
         });
 
@@ -3395,14 +3915,28 @@ impl LayerStack {
         let rh = dirty_rect[3].min(h - ry);
         if rw == 0 || rh == 0 {
             if !out_valid || !lower_hit {
-                self.composite_with_cache_into(params, options, material_mask, cache, out);
+                self.composite_with_cache_with_rules_into(
+                    params,
+                    options,
+                    material_mask,
+                    rules,
+                    cache,
+                    out,
+                );
                 return [0, 0, w, h];
             }
             return [0, 0, 0, 0];
         }
 
         if has_upper_filter || !out_valid || !lower_hit || rw + 4 >= w || rh + 4 >= h {
-            self.composite_with_cache_into(params, options, material_mask, cache, out);
+            self.composite_with_cache_with_rules_into(
+                params,
+                options,
+                material_mask,
+                rules,
+                cache,
+                out,
+            );
             return [0, 0, w, h];
         }
 
@@ -3416,8 +3950,10 @@ impl LayerStack {
                     h,
                     params,
                     options,
+                    rules,
                     params_hash,
                     options_hash,
+                    rules_hash,
                 );
             }
         }
@@ -3742,11 +4278,39 @@ impl LayerStack {
             self.layers.len(),
             params,
             &PbrGeneratorOptions::default(),
+            &[],
+            hash_color_rules(&[]),
             &mut cache,
             &mut out,
         );
         out
     }
+}
+
+fn shift_pixel_buffer(src: &[u8], w: u32, h: u32, bpp: usize, dx: i32, dy: i32) -> Vec<u8> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let wi = w as i64;
+    let hi = h as i64;
+    let row_bytes = wu * bpp;
+    let mut out = vec![0u8; hu * row_bytes];
+    let sx0 = (-(dx as i64)).rem_euclid(wi) as usize;
+    let split_px = wu - sx0;
+    let split_bytes = split_px * bpp;
+    let sx0_bytes = sx0 * bpp;
+
+    for y in 0..hu {
+        let sy = (y as i64 - dy as i64).rem_euclid(hi) as usize;
+        let src_row = &src[sy * row_bytes..(sy + 1) * row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        if split_bytes > 0 {
+            dst_row[..split_bytes].copy_from_slice(&src_row[sx0_bytes..]);
+        }
+        if sx0_bytes > 0 {
+            dst_row[split_bytes..].copy_from_slice(&src_row[..sx0_bytes]);
+        }
+    }
+    out
 }
 
 fn compute_normals_from_height(
