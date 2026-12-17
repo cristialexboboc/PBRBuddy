@@ -16,7 +16,6 @@ cargo test --no-fail-fast
 cargo build --release
 ```
 
-Prebuilt installers and release packages (ignored in `dist/`) should be published via GitHub Releases rather than committed to Git.
 
 ## License
 
