@@ -3,7 +3,7 @@
 **/*.rs.bk
 *.pdb
 
-# Built release packages / installers (upload these to GitHub Releases instead)
+# Built release packages (upload these to GitHub Releases instead)
 /dist/
 
 # Local app runtime/config state & temporary files
