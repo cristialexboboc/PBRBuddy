@@ -2464,7 +2464,6 @@ dependencies = [
  "flate2",
  "gltf",
  "image",
- "prost",
  "rfd",
  "serde",
  "serde_json",

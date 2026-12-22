@@ -29,7 +29,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
-prost = "0.14"
 tempfile = "3"
 
 [profile.release]
