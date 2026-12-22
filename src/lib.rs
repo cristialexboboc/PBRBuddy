@@ -25,6 +25,8 @@ pub mod theme;
 pub mod types;
 pub mod ui_export;
 pub mod ui_help;
+pub mod ui_hub;
 pub mod ui_palette;
 pub mod ui_pbr;
 pub mod ui_preferences;
+pub mod ui_tour;

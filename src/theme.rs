@@ -192,16 +192,31 @@ pub fn apply_vgui_style(ctx: &egui::Context, theme: ThemeId) {
 
 /// Applies VGUI styling with optional compact density for narrow/small viewports.
 pub fn apply_vgui_style_with_options(ctx: &egui::Context, theme: ThemeId, compact: bool) {
+    apply_vgui_style_with_text_scale(ctx, theme, compact, 1.0);
+}
+
+/// Applies VGUI styling with optional compact density and a user-configurable text size multiplier.
+pub fn apply_vgui_style_with_text_scale(
+    ctx: &egui::Context,
+    theme: ThemeId,
+    compact: bool,
+    text_scale: f32,
+) {
     let pal = ThemePalette::for_theme(theme);
     let mut style = (*ctx.style()).clone();
+    let ts = if text_scale.is_finite() {
+        text_scale.clamp(0.85, 1.60)
+    } else {
+        1.15
+    };
 
     if compact {
         style.text_styles = [
-            (TextStyle::Small, FontId::new(9.5, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(10.5, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(10.5, FontFamily::Proportional)),
-            (TextStyle::Heading, FontId::new(11.5, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(9.5, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(9.5 * ts, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(10.5 * ts, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(10.5 * ts, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(11.5 * ts, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(9.5 * ts, FontFamily::Monospace)),
         ]
         .into();
 
@@ -215,11 +230,11 @@ pub fn apply_vgui_style_with_options(ctx: &egui::Context, theme: ThemeId, compac
         style.spacing.scroll.bar_width = 8.0;
     } else {
         style.text_styles = [
-            (TextStyle::Small, FontId::new(10.0, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(11.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(11.0, FontFamily::Proportional)),
-            (TextStyle::Heading, FontId::new(12.5, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(10.0, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(10.0 * ts, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(11.0 * ts, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(11.0 * ts, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(12.5 * ts, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(10.0 * ts, FontFamily::Monospace)),
         ]
         .into();
 

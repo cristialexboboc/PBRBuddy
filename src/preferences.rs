@@ -75,6 +75,8 @@ pub struct GeneralPreferences {
     pub recent_projects: Vec<PathBuf>,
     pub autosave_interval_secs: u32,
     pub proxy_preview_threshold: u32,
+    /// Set once the first-launch guided tour has been shown.
+    pub tour_seen: bool,
 }
 
 impl Default for GeneralPreferences {
@@ -93,6 +95,7 @@ impl Default for GeneralPreferences {
             recent_projects: Vec::new(),
             autosave_interval_secs: 120,
             proxy_preview_threshold: 1024,
+            tour_seen: false,
         }
     }
 }
@@ -141,6 +144,7 @@ pub struct UiPreferences {
     pub neutral_surround: bool,
     pub scale_mode: UiScaleMode,
     pub manual_scale: f32,
+    pub text_scale: f32,
     pub show_viewport_hud: bool,
     pub compact_mode: bool,
 }
@@ -152,6 +156,7 @@ impl Default for UiPreferences {
             neutral_surround: false,
             scale_mode: UiScaleMode::Auto,
             manual_scale: 1.0,
+            text_scale: 1.15,
             show_viewport_hud: true,
             compact_mode: false,
         }
@@ -162,6 +167,7 @@ impl UiPreferences {
     pub fn sanitize_finite(&mut self) {
         let d = Self::default();
         self.manual_scale = sanitize_f32(self.manual_scale, d.manual_scale, 0.75, 2.0);
+        self.text_scale = sanitize_f32(self.text_scale, d.text_scale, 0.85, 1.60);
     }
 }
 

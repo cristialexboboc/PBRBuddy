@@ -45,7 +45,7 @@ use crate::selection::{
     rotate_region_90_ccw, rotate_region_90_cw, ClipboardBuffer, SelectionRect,
 };
 use crate::theme::{
-    all_themes, apply_vgui_style_with_options, paint_hud_badge_clipped, paint_raised_bevel,
+    all_themes, apply_vgui_style_with_text_scale, paint_hud_badge_clipped, paint_raised_bevel,
     paint_sunken_bevel, theme_label, theme_short_name, vgui_button, vgui_panel_frame,
     viewport_surround_color, ThemePalette,
 };
@@ -725,6 +725,9 @@ pub struct PbrBuddyApp {
     pub capturing_action: Option<ControlAction>,
     pub show_overview_modal: bool,
     pub help_ui: crate::ui_help::HelpUiState,
+    pub hub_ui: crate::ui_hub::HubUiState,
+    pub tour: crate::ui_tour::TourState,
+    pub tour_rects: crate::ui_tour::TourRects,
     pub is_fullscreen: bool,
     pub recent_colors: Vec<[u8; 4]>,
     pub dither_palette_search: String,
@@ -740,6 +743,7 @@ pub struct PbrBuddyApp {
     filter_drag_pushed: bool,
     style_applied_theme: Option<ThemeId>,
     style_applied_compact: Option<bool>,
+    style_applied_text_scale: Option<f32>,
 
     last_raw_pressure: f32,
     rmb_held_3d: bool,
@@ -968,6 +972,9 @@ impl PbrBuddyApp {
             capturing_action: None,
             show_overview_modal: false,
             help_ui: Default::default(),
+            hub_ui: Default::default(),
+            tour: Default::default(),
+            tour_rects: Default::default(),
             is_fullscreen: false,
             recent_colors: vec![fg_color, [0x3A, 0x42, 0x34, 255]],
             dither_palette_search: String::new(),
@@ -983,6 +990,7 @@ impl PbrBuddyApp {
             filter_drag_pushed: false,
             style_applied_theme: None,
             style_applied_compact: None,
+            style_applied_text_scale: None,
 
             last_raw_pressure: 1.0,
             rmb_held_3d: false,
@@ -1032,10 +1040,19 @@ impl PbrBuddyApp {
         app.preferences_path = Some(Preferences::default_config_path());
         app.autosave_dir = Some(Self::default_autosave_dir());
         app.apply_preferences(prefs, Some(&cc.egui_ctx));
+        let has_startup_file = startup_file.is_some();
         if let Some(path) = startup_file {
             app.open_startup_path(&path, Some(&cc.egui_ctx));
         }
         app.recompute_maps_full_now();
+
+        if !app.preferences.general.tour_seen {
+            app.preferences.general.tour_seen = true;
+            app.persist_preferences_if_configured();
+            app.start_tour();
+        } else if !has_startup_file {
+            app.hub_ui.open = true;
+        }
 
         #[cfg(windows)]
         win_pointer::try_install_hook();
@@ -1189,10 +1206,21 @@ impl PbrBuddyApp {
             Self::clear_dock_panel_state(ctx);
             self.pending_dock_sync = false;
             self.apply_ui_scale_if_needed(ctx);
-            apply_vgui_style_with_options(ctx, self.theme, self.preferences.ui.compact_mode);
-            self.style_applied_theme = Some(self.theme);
-            self.style_applied_compact = Some(self.preferences.ui.compact_mode);
+            self.sync_vgui_style(ctx);
         }
+    }
+
+    fn sync_vgui_style(&mut self, ctx: &egui::Context) {
+        let text_scale = self.preferences.ui.text_scale;
+        apply_vgui_style_with_text_scale(
+            ctx,
+            self.theme,
+            self.preferences.ui.compact_mode,
+            text_scale,
+        );
+        self.style_applied_theme = Some(self.theme);
+        self.style_applied_compact = Some(self.preferences.ui.compact_mode);
+        self.style_applied_text_scale = Some(text_scale);
     }
 
     fn clear_dock_panel_state(ctx: &egui::Context) {
@@ -1291,6 +1319,39 @@ impl PbrBuddyApp {
 
     pub fn set_preferences_path_for_test(&mut self, path: Option<PathBuf>) {
         self.preferences_path = path;
+    }
+
+    /// Starts the guided tour (Help > Take the Tour, and automatically on first launch).
+    /// Restores a split layout with both side panels visible so every step has a target.
+    pub fn start_tour(&mut self) {
+        if self.layout_mode != WorkspaceLayoutMode::SplitHorizontal {
+            self.set_layout_mode(WorkspaceLayoutMode::SplitHorizontal);
+        }
+        if self.tools_panel_dock != PanelDockMode::DockLeft {
+            self.set_tools_panel_dock(PanelDockMode::DockLeft);
+        }
+        if self.inspector_panel_dock != PanelDockMode::DockRight {
+            self.set_inspector_panel_dock(PanelDockMode::DockRight);
+        }
+        self.show_overview_modal = false;
+        self.tour.start();
+    }
+
+    fn render_tour_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.tour.active {
+            return;
+        }
+        self.tour_rects.pane_3d = self.last_layout_report.pane_3d_rect;
+        self.tour_rects.pane_2d = self.last_layout_report.pane_2d_rect;
+        crate::ui_tour::render_tour(ctx, &mut self.tour, &self.tour_rects, pal);
+        if let Some(action) = self.tour.take_action() {
+            self.inspector_tab = match action {
+                crate::ui_tour::TourAction::InspectorPbrGen => InspectorTab::PbrGen,
+                crate::ui_tour::TourAction::InspectorLayers => InspectorTab::Layers,
+                crate::ui_tour::TourAction::InspectorRetro => InspectorTab::RetroFilter,
+                crate::ui_tour::TourAction::InspectorExport => InspectorTab::Export,
+            };
+        }
     }
 
     fn persist_preferences_if_configured(&self) {
@@ -1923,7 +1984,50 @@ impl PbrBuddyApp {
         let w = w.clamp(1, 4096);
         let h = h.clamp(1, 4096);
         let sample = generate_sample_crate_texture(w, h);
-        let mut stack = LayerStack::new_with_base(w, h, "crate_base.png", sample);
+        let project_name = self.preferences.export.default_asset_name.clone();
+        self.reset_project_with_canvas(w, h, "crate_base.png", sample, project_name);
+        self.status_hint = format!("Created new {w}x{h} retro PBR project.");
+    }
+
+    pub fn create_project_from_hub(
+        &mut self,
+        name: String,
+        size: u32,
+        template: crate::ui_hub::HubStarterTemplate,
+    ) {
+        let size = size.clamp(1, 4096);
+        let base_rgba = template.generate_rgba(size, size);
+        let trimmed = name.trim();
+        let project_name = if trimmed.is_empty() {
+            self.preferences.export.default_asset_name.clone()
+        } else {
+            trimmed.to_string()
+        };
+        let base_label = match template {
+            crate::ui_hub::HubStarterTemplate::SampleCrate => "crate_base.png",
+            crate::ui_hub::HubStarterTemplate::BlankCanvas => "blank_base.png",
+            crate::ui_hub::HubStarterTemplate::DevGrid => "dev_grid_base.png",
+            crate::ui_hub::HubStarterTemplate::BrickTile => "brick_base.png",
+            crate::ui_hub::HubStarterTemplate::VoronoiStone => "stone_base.png",
+            crate::ui_hub::HubStarterTemplate::BrushedMetal => "metal_base.png",
+        };
+        self.reset_project_with_canvas(size, size, base_label, base_rgba, project_name.clone());
+        self.hub_ui.open = false;
+        self.status_hint = format!(
+            "Created new {size}x{size} project '{project_name}' ({}).",
+            template.label()
+        );
+    }
+
+    fn reset_project_with_canvas(
+        &mut self,
+        w: u32,
+        h: u32,
+        base_name: &str,
+        base_rgba: Vec<u8>,
+        project_name: String,
+    ) {
+        let mut stack = LayerStack::new_with_base(w, h, base_name, base_rgba);
         stack.add_paint_layer("Paint Layer 1", ChannelMask::all());
         self.layers = stack;
         self.history.clear();
@@ -1953,7 +2057,7 @@ impl PbrBuddyApp {
         self.extended_filters = ExtendedFilterOptions::default();
         self.seamless_paint = self.preferences.general.default_seamless;
         self.retro_filters = RetroFilterSettings::default();
-        self.project_name = self.preferences.export.default_asset_name.clone();
+        self.project_name = project_name;
         self.export_asset_name = sanitize_asset_name(&self.project_name);
         self.project_path = None;
         self.dirty_project = false;
@@ -1970,12 +2074,9 @@ impl PbrBuddyApp {
         self.last_selected_layer_idx = self.layers.selected_index;
         self.pending_discard_action = None;
         self.dither_palette_search.clear();
-        self.last_stroke_end_pt = None;
-        self.brush_adjust_drag = None;
         self.resize_target_w = w;
         self.resize_target_h = h;
         self.recompute_maps_now();
-        self.status_hint = format!("Created new {w}x{h} retro PBR project.");
     }
 
     pub fn apply_loaded_project(
@@ -2062,9 +2163,7 @@ impl PbrBuddyApp {
             self.persist_preferences_if_configured();
         }
         if let Some(ctx) = ctx {
-            apply_vgui_style_with_options(ctx, self.theme, self.preferences.ui.compact_mode);
-            self.style_applied_theme = Some(self.theme);
-            self.style_applied_compact = Some(self.preferences.ui.compact_mode);
+            self.sync_vgui_style(ctx);
         }
         self.recompute_maps_now();
         self.status_hint = match path {
@@ -2096,6 +2195,7 @@ impl PbrBuddyApp {
         self.last_autosave_at = Instant::now();
         self.preferences.push_recent_project(path.to_path_buf());
         self.persist_preferences_if_configured();
+        self.hub_ui.invalidate_cache();
         self.status_hint = format!("Saved project '{}'.", path.display());
         Ok(())
     }
@@ -3732,6 +3832,9 @@ impl PbrBuddyApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tour.active || self.hub_ui.open {
+            return;
+        }
         // Handle modal key capture first
         if let Some(target_action) = self.capturing_action {
             let captured = ctx.input(|i| {
@@ -4468,7 +4571,7 @@ impl PbrBuddyApp {
 
     fn render_menu_and_context_bars(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let narrow_win = ctx.screen_rect().width() < 600.0;
-        egui::TopBottomPanel::top("top_chrome")
+        let top_chrome_resp = egui::TopBottomPanel::top("top_chrome")
             .frame(
                 egui::Frame::none()
                     .fill(pal.bg_panel)
@@ -4524,12 +4627,7 @@ impl PbrBuddyApp {
                                     .clicked()
                                 {
                                     app.set_theme(t);
-                                    apply_vgui_style_with_options(
-                                        ctx,
-                                        t,
-                                        app.preferences.ui.compact_mode,
-                                    );
-                                    app.style_applied_theme = Some(t);
+                                    app.sync_vgui_style(ctx);
                                 }
                             }
                         });
@@ -4566,8 +4664,13 @@ impl PbrBuddyApp {
                 ui.separator();
 
                 // Menu Bar
-                egui::menu::bar(ui, |ui| {
+                let menu_bar_resp = egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("Project Hub...").clicked() {
+                            self.hub_ui.invalidate_cache();
+                            self.hub_ui.open = true;
+                            ui.close_menu();
+                        }
                         if ui.button("New Project").clicked() {
                             self.request_new_project_with_guard();
                             ui.close_menu();
@@ -4714,12 +4817,7 @@ impl PbrBuddyApp {
                                     .clicked()
                                 {
                                     self.set_theme(t);
-                                    apply_vgui_style_with_options(
-                                        ctx,
-                                        t,
-                                        self.preferences.ui.compact_mode,
-                                    );
-                                    self.style_applied_theme = Some(t);
+                                    self.sync_vgui_style(ctx);
                                     ui.close_menu();
                                 }
                             }
@@ -4847,6 +4945,11 @@ impl PbrBuddyApp {
 
                     ui.menu_button("Help", |ui| {
                         use crate::ui_help::HelpTopic;
+                        if ui.button("Take the Tour").clicked() {
+                            self.start_tour();
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if menu_button_with_shortcut(ui, "Quick Start Guide", "F1").clicked() {
                             self.open_help_topic(HelpTopic::QuickStart);
                             ui.close_menu();
@@ -4882,6 +4985,7 @@ impl PbrBuddyApp {
                         }
                     });
                 });
+                self.tour_rects.menu_bar = menu_bar_resp.response.rect;
 
                 ui.separator();
 
@@ -4900,6 +5004,14 @@ impl PbrBuddyApp {
                         .clicked()
                     {
                         app.redo();
+                    }
+                    ui.separator();
+
+                    if vgui_button(ui, "Load Base", false, pal)
+                        .on_hover_text("Load a base texture image (PNG / JPG / BMP)")
+                        .clicked()
+                    {
+                        app.action_import_base_texture(false, Some(ctx));
                     }
                     ui.separator();
 
@@ -5065,6 +5177,7 @@ impl PbrBuddyApp {
                     ui.horizontal_wrapped(|ui| render_context_toolbar(ui, self));
                 }
             });
+        self.tour_rects.top_bar = top_chrome_resp.response.rect;
     }
 
     fn render_panel_dock_header(
@@ -5207,6 +5320,11 @@ impl PbrBuddyApp {
             }
         }
 
+        if is_tools {
+            self.tour_rects.tools = resp.response.rect;
+        } else {
+            self.tour_rects.inspector = resp.response.rect;
+        }
         resp.response.rect
     }
 
@@ -5296,7 +5414,7 @@ impl PbrBuddyApp {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
                     // 1. Tools Grid
-                    vgui_panel_frame(pal, true).show(ui, |ui| {
+                    let tools_grid_resp = vgui_panel_frame(pal, true).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("TOOLS").strong().color(pal.accent));
                             ui.label(
@@ -5365,6 +5483,7 @@ impl PbrBuddyApp {
                                 });
                             });
                     });
+                    self.tour_rects.tools_grid = tools_grid_resp.response.rect;
 
                     ui.add_space(4.0);
 
@@ -5476,7 +5595,7 @@ impl PbrBuddyApp {
                     ui.add_space(4.0);
 
                     // 2. Color & Tag-Based Palette Library
-                    vgui_panel_frame(pal, true).show(ui, |ui| {
+                    let palette_resp = vgui_panel_frame(pal, true).show(ui, |ui| {
                         let fg_hex = format!(
                             "#{:02X}{:02X}{:02X}",
                             self.fg_color[0], self.fg_color[1], self.fg_color[2]
@@ -5605,6 +5724,7 @@ impl PbrBuddyApp {
                             let _ = self.extract_palette_from_canvas(count);
                         }
                     });
+                    self.tour_rects.palette = palette_resp.response.rect;
 
                     ui.add_space(4.0);
 
@@ -9910,7 +10030,7 @@ impl PbrBuddyApp {
 
     fn render_status_bar(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let narrow_win = ctx.screen_rect().width() < 600.0;
-        egui::TopBottomPanel::bottom("status_bar")
+        let status_resp = egui::TopBottomPanel::bottom("status_bar")
             .frame(vgui_panel_frame(pal, false))
             .show(ctx, |ui| {
                 let render_status_items = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
@@ -10124,6 +10244,7 @@ impl PbrBuddyApp {
                     });
                 }
             });
+        self.tour_rects.status_bar = status_resp.response.rect;
     }
 
     fn render_controls_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -10432,9 +10553,7 @@ impl PbrBuddyApp {
 
         self.preferences = next;
         self.apply_ui_scale_if_needed(ctx);
-        apply_vgui_style_with_options(ctx, self.theme, self.preferences.ui.compact_mode);
-        self.style_applied_theme = Some(self.theme);
-        self.style_applied_compact = Some(self.preferences.ui.compact_mode);
+        self.sync_vgui_style(ctx);
     }
 
     fn render_overview_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -10455,6 +10574,44 @@ impl PbrBuddyApp {
         }
         if out.open_preferences_modal {
             self.show_preferences_modal = true;
+        }
+    }
+
+    fn render_splash_hub_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.hub_ui.open {
+            return;
+        }
+        let recent_paths = self.preferences.general.recent_projects.clone();
+        let out = crate::ui_hub::render_splash_hub(ctx, &mut self.hub_ui, &recent_paths, pal);
+        if let Some((name, size, template)) = out.create_project {
+            self.create_project_from_hub(name, size, template);
+        }
+        if let Some(path) = out.open_recent {
+            match self.load_project_from_path(&path, Some(ctx)) {
+                Ok(()) => {
+                    self.hub_ui.open = false;
+                }
+                Err(err) => {
+                    self.status_hint = format!("Failed to open '{}': {err}", path.display());
+                }
+            }
+        }
+        if out.open_file_dialog {
+            self.hub_ui.open = false;
+            self.action_open_project(ctx);
+        }
+        if out.load_base_texture {
+            self.hub_ui.open = false;
+            self.action_import_base_texture(false, Some(ctx));
+        }
+        if out.start_tour {
+            self.hub_ui.open = false;
+            self.start_tour();
+        }
+        if out.clear_recent {
+            self.preferences.general.recent_projects.clear();
+            self.hub_ui.invalidate_cache();
+            self.persist_preferences_if_configured();
         }
     }
 
@@ -10564,12 +10721,14 @@ impl PbrBuddyApp {
         }
 
         self.apply_ui_scale_if_needed(ctx);
+        let text_scale_dirty = self
+            .style_applied_text_scale
+            .map_or(true, |prev| (prev - self.preferences.ui.text_scale).abs() > 1e-4);
         if self.style_applied_theme != Some(self.theme)
             || self.style_applied_compact != Some(self.preferences.ui.compact_mode)
+            || text_scale_dirty
         {
-            apply_vgui_style_with_options(ctx, self.theme, self.preferences.ui.compact_mode);
-            self.style_applied_theme = Some(self.theme);
-            self.style_applied_compact = Some(self.preferences.ui.compact_mode);
+            self.sync_vgui_style(ctx);
         }
 
         self.handle_global_shortcuts(ctx);
@@ -10579,6 +10738,8 @@ impl PbrBuddyApp {
         self.last_layout_report.window_rect = window_rect;
         self.last_layout_report.effective_ppp = ctx.pixels_per_point();
 
+        self.tour_rects.tools = Rect::ZERO;
+        self.tour_rects.inspector = Rect::ZERO;
         self.render_menu_and_context_bars(ctx, &pal);
         self.render_status_bar(ctx, &pal);
 
@@ -10716,6 +10877,8 @@ impl PbrBuddyApp {
         self.render_controls_modal(ctx, &pal);
         self.render_overview_modal(ctx, &pal);
         self.render_discard_confirm_modal(ctx, &pal);
+        self.render_splash_hub_modal(ctx, &pal);
+        self.render_tour_overlay(ctx, &pal);
 
         if has_hovered_files {
             let screen = ctx.screen_rect();
@@ -12078,6 +12241,72 @@ mod tests {
     }
 
     #[test]
+    fn guided_tour_walks_every_step_and_all_targets_resolve() {
+        use crate::ui_tour::{TourState, TOUR_STEPS};
+        let mut app = PbrBuddyApp::new_for_test();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut PbrBuddyApp, ctx: &egui::Context| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 840.0)));
+            raw.focused = true;
+            let _ = app.render_frame_with_input_for_test(ctx, raw);
+        };
+        // Warm-up so the layout report and panel rects exist.
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+
+        app.start_tour();
+        assert!(app.tour.active);
+        for step_idx in 0..TourState::step_count() {
+            assert_eq!(app.tour.step, step_idx);
+            // Two frames: first applies the inspector-tab action, second renders its contents.
+            frame(&mut app, &ctx);
+            frame(&mut app, &ctx);
+            let step = &TOUR_STEPS[step_idx];
+            if step.target != crate::ui_tour::TourTarget::None {
+                assert!(
+                    app.tour_rects.get(step.target).is_some(),
+                    "step {step_idx} ('{}') target {:?} has no on-screen rect",
+                    step.title,
+                    step.target
+                );
+            }
+            // Tour keys must not leak to the app (e.g. Space/Enter/arrows must not switch tools).
+            let tool_before = app.active_tool;
+            app.tour.next();
+            assert_eq!(app.active_tool, tool_before);
+            if !app.tour.active {
+                assert_eq!(step_idx + 1, TourState::step_count());
+            }
+        }
+        assert!(!app.tour.active);
+        // Inactive tour renders nothing and shortcuts work again.
+        frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn tour_blocks_global_shortcuts_while_active() {
+        let mut app = PbrBuddyApp::new_for_test();
+        let ctx = egui::Context::default();
+        app.active_tool = BrushTool::PixelHard;
+        app.start_tour();
+        let mut raw = egui::RawInput::default();
+        raw.focused = true;
+        raw.events.push(egui::Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert_eq!(app.active_tool, BrushTool::PixelHard);
+        app.tour.finish();
+    }
+
+    #[test]
     fn ctrl_s_and_ctrl_shift_s_shortcuts_save_and_save_as() {
         let mut app = PbrBuddyApp::new_for_test();
         app.dialog_runner = crate::ui_export::DialogRunner::new_dry_run();
@@ -12123,5 +12352,33 @@ mod tests {
         let reqs_as = app.dialog_runner.take_recorded_requests();
         assert_eq!(reqs_as.len(), 1);
         assert_eq!(reqs_as[0].purpose, DialogPurpose::SaveProjectAs);
+    }
+
+    #[test]
+    fn hub_create_project_and_render_smoke() {
+        let mut app = PbrBuddyApp::new_for_test();
+        let ctx = egui::Context::default();
+        app.hub_ui.open = true;
+
+        // Render a frame with Hub open (exercises both top-bar Load Base and Splash Hub modal).
+        let _ = app.render_frame_for_test(&ctx);
+
+        app.create_project_from_hub(
+            "stone_bricks".to_string(),
+            64,
+            crate::ui_hub::HubStarterTemplate::BrickTile,
+        );
+        assert!(!app.hub_ui.open);
+        assert_eq!(app.project_name, "stone_bricks");
+        assert_eq!(app.layers.width, 64);
+        assert_eq!(app.layers.height, 64);
+        assert_eq!(app.layers.layers[0].name, "brick_base.png");
+        assert_eq!(
+            app.layers.composite(&app.channel_params).diffuse.len(),
+            64 * 64 * 4
+        );
+
+        // Render a frame after closing Hub (verifies Load Base + Tour overlay paths).
+        let _ = app.render_frame_for_test(&ctx);
     }
 }

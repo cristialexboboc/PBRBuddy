@@ -496,6 +496,14 @@ fn render_section_ui_scaling(
                 .changed();
         });
         changed |= ui
+            .add(
+                egui::Slider::new(&mut prefs.ui.text_scale, 0.85..=1.60)
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .text("Text Size"),
+            )
+            .changed();
+        changed |= ui
             .checkbox(&mut prefs.ui.show_viewport_hud, "Show Viewport HUD Overlays")
             .changed();
         changed |= ui
