@@ -199,11 +199,20 @@ fn apply_parallax_uv(
     if !mask.height || !scale.is_finite() || scale <= 0.0001 {
         return (tu_raw, tv_raw);
     }
-    let vz = view_ts[2].max(0.15);
-    let steps = steps.clamp(4, 32);
-    let layer_depth = 1.0 / steps as f32;
-    let p_x = (view_ts[0] / vz) * scale;
-    let p_y = (view_ts[1] / vz) * scale;
+    let ts_len = (view_ts[0] * view_ts[0] + view_ts[1] * view_ts[1] + view_ts[2] * view_ts[2]).sqrt();
+    let (vx, vy, vnz) = if ts_len > 1e-6 {
+        (view_ts[0] / ts_len, view_ts[1] / ts_len, view_ts[2] / ts_len)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    let vz = vnz.max(0.15);
+    let safe_steps = steps.clamp(4, 32);
+    let min_layers = (safe_steps / 2).max(4) as f32;
+    let max_layers = safe_steps as f32;
+    let num_layers = lerp(max_layers, min_layers, vnz.abs().clamp(0.0, 1.0));
+    let layer_depth = 1.0 / num_layers;
+    let p_x = (vx / vz) * scale;
+    let p_y = (vy / vz) * scale;
     let dx = p_x * layer_depth;
     let dy = p_y * layer_depth;
 
@@ -211,34 +220,41 @@ fn apply_parallax_uv(
     let mut cur_v = tv_raw;
     let mut cur_layer = 0.0f32;
     let mut cur_depth = 1.0 - sample_height_tiled(maps, mask, cur_u, cur_v, nearest);
-    let mut prev_u = cur_u;
-    let mut prev_v = cur_v;
-    let mut prev_layer = 0.0f32;
-    let mut prev_depth = cur_depth;
+    let max_iter = num_layers.ceil() as u32;
 
-    for _ in 0..steps {
+    for _ in 0..max_iter.min(safe_steps) {
         if cur_layer >= cur_depth {
             break;
         }
-        prev_u = cur_u;
-        prev_v = cur_v;
-        prev_layer = cur_layer;
-        prev_depth = cur_depth;
         cur_u -= dx;
         cur_v -= dy;
         cur_layer += layer_depth;
         cur_depth = 1.0 - sample_height_tiled(maps, mask, cur_u, cur_v, nearest);
     }
 
-    let after_depth = cur_depth - cur_layer;
-    let before_depth = prev_depth - prev_layer;
-    let denom = after_depth - before_depth;
-    let weight = if denom.abs() > 1e-5 {
-        (after_depth / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (lerp(cur_u, prev_u, weight), lerp(cur_v, prev_v, weight))
+    // Godot-style Deep Parallax binary search refinement (6 iterations)
+    let mut half_dx = dx * 0.5;
+    let mut half_dy = dy * 0.5;
+    let mut half_layer = layer_depth * 0.5;
+    cur_u += half_dx;
+    cur_v += half_dy;
+    cur_layer -= half_layer;
+    for _ in 0..6 {
+        half_dx *= 0.5;
+        half_dy *= 0.5;
+        half_layer *= 0.5;
+        cur_depth = 1.0 - sample_height_tiled(maps, mask, cur_u, cur_v, nearest);
+        if cur_depth > cur_layer {
+            cur_u -= half_dx;
+            cur_v -= half_dy;
+            cur_layer += half_layer;
+        } else {
+            cur_u += half_dx;
+            cur_v += half_dy;
+            cur_layer -= half_layer;
+        }
+    }
+    (cur_u, cur_v)
 }
 
 fn sample_maps_tiled(

@@ -630,18 +630,18 @@ pub fn render_palette_panel(
                 .small()
                 .color(pal.text_muted),
         );
-        for count in [8usize, 16, 32, 64] {
-            if vgui_button(
-                ui,
-                &count.to_string(),
-                ui_state.extract_color_count == count,
-                pal,
-            )
-            .clicked()
-            {
-                ui_state.extract_color_count = count;
-            }
-        }
+        egui::ComboBox::from_id_salt("palette_extract_count_combo")
+            .selected_text(format!("{} colors", ui_state.extract_color_count))
+            .width(78.0)
+            .show_ui(ui, |ui| {
+                for count in [8usize, 16, 32, 64] {
+                    ui.selectable_value(
+                        &mut ui_state.extract_color_count,
+                        count,
+                        format!("{count} colors"),
+                    );
+                }
+            });
         if vgui_button(ui, "Extract", false, pal).clicked() {
             outcome.extract_requested = Some(ui_state.extract_color_count);
         }

@@ -3,8 +3,9 @@ use eframe::egui;
 use crate::presets::MaterialPreset;
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{
-    ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, NormalFilterKernel,
-    NormalKernel, PbrGeneratorOptions, ThemeId, MAX_COLOR_MASK_RULES,
+    ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, HeightAlgorithm,
+    NormalAlgorithm, NormalFilterKernel, NormalKernel, PbrGeneratorOptions, ThemeId,
+    MAX_COLOR_MASK_RULES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,10 +115,14 @@ fn render_channel_section(
     };
     vgui_panel_frame(pal, true).show(ui, |ui| {
         let id = ui.make_persistent_id(id_salt);
+        let default_open = matches!(
+            channel,
+            ChannelId::Diffuse | ChannelId::Height | ChannelId::Normal
+        );
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
             id,
-            true,
+            default_open,
         );
         ui.horizontal(|ui| {
             let toggle_glyph = if state.is_open() { "[-]" } else { "[+]" };
@@ -322,6 +327,42 @@ pub fn render_pbr_gen_tab_ex(
         &mut solo,
         pal,
         |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Algorithm:");
+                let h_lbl = match options.height_algorithm {
+                    HeightAlgorithm::Luminance => "Luminance",
+                    HeightAlgorithm::MultiScaleRelief => "Multi-Scale Relief",
+                    HeightAlgorithm::NormalToHeight => "Normal to Height",
+                    HeightAlgorithm::NeuralOnnx => "Neural (ONNX)",
+                };
+                egui::ComboBox::from_id_salt("pbr_height_algo_combo")
+                    .selected_text(h_lbl)
+                    .show_ui(ui, |ui| {
+                        for (algo, lbl) in [
+                            (HeightAlgorithm::Luminance, "Luminance"),
+                            (HeightAlgorithm::MultiScaleRelief, "Multi-Scale Relief"),
+                            (HeightAlgorithm::NormalToHeight, "Normal to Height"),
+                            (HeightAlgorithm::NeuralOnnx, "Neural (ONNX)"),
+                        ] {
+                            if ui
+                                .selectable_label(options.height_algorithm == algo, lbl)
+                                .clicked()
+                            {
+                                options.height_algorithm = algo;
+                                outcome.options_changed = true;
+                            }
+                        }
+                    });
+            });
+            if options.height_algorithm == HeightAlgorithm::NeuralOnnx {
+                ui.label(
+                    egui::RichText::new(
+                        "2D image-to-height ONNX (recommended: Depth-Anything-V2-Small, Apache-2.0, in models/). Falls back to Multi-Scale Relief if absent.",
+                    )
+                    .small()
+                    .color(pal.text_muted),
+                );
+            }
             slider_f32(
                 ui,
                 &mut params.height_contrast,
@@ -428,25 +469,77 @@ pub fn render_pbr_gen_tab_ex(
                 NormalKernel::Sobel => NormalFilterKernel::Sobel,
                 NormalKernel::Scharr => NormalFilterKernel::Scharr,
             });
+            let active_normal_algo = match options.normal_algorithm {
+                NormalAlgorithm::MultiScale => NormalAlgorithm::MultiScale,
+                NormalAlgorithm::NeuralOnnx => NormalAlgorithm::NeuralOnnx,
+                NormalAlgorithm::FromHeight(_) => NormalAlgorithm::FromHeight(active_kernel),
+            };
+            let n_lbl = match active_normal_algo {
+                NormalAlgorithm::FromHeight(NormalFilterKernel::Sobel) => "From Height: Sobel",
+                NormalAlgorithm::FromHeight(NormalFilterKernel::Scharr) => "From Height: Scharr",
+                NormalAlgorithm::FromHeight(NormalFilterKernel::Prewitt) => "From Height: Prewitt",
+                NormalAlgorithm::MultiScale => "Multi-Scale Normal",
+                NormalAlgorithm::NeuralOnnx => "Neural (ONNX)",
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label("Kernel:");
-                if vgui_button(ui, "Sobel", active_kernel == NormalFilterKernel::Sobel, pal).clicked() {
-                    params.normal_kernel = NormalKernel::Sobel;
-                    options.normal_kernel_override = None;
-                    outcome.params_changed = true;
-                    outcome.options_changed = true;
-                }
-                if vgui_button(ui, "Scharr", active_kernel == NormalFilterKernel::Scharr, pal).clicked() {
-                    params.normal_kernel = NormalKernel::Scharr;
-                    options.normal_kernel_override = None;
-                    outcome.params_changed = true;
-                    outcome.options_changed = true;
-                }
-                if vgui_button(ui, "Prewitt", active_kernel == NormalFilterKernel::Prewitt, pal).clicked() {
-                    options.normal_kernel_override = Some(NormalFilterKernel::Prewitt);
-                    outcome.options_changed = true;
-                }
+                ui.label("Algorithm:");
+                egui::ComboBox::from_id_salt("pbr_normal_algo_combo")
+                    .selected_text(n_lbl)
+                    .show_ui(ui, |ui| {
+                        for (algo, lbl) in [
+                            (
+                                NormalAlgorithm::FromHeight(NormalFilterKernel::Sobel),
+                                "From Height: Sobel",
+                            ),
+                            (
+                                NormalAlgorithm::FromHeight(NormalFilterKernel::Scharr),
+                                "From Height: Scharr",
+                            ),
+                            (
+                                NormalAlgorithm::FromHeight(NormalFilterKernel::Prewitt),
+                                "From Height: Prewitt",
+                            ),
+                            (NormalAlgorithm::MultiScale, "Multi-Scale Normal"),
+                            (NormalAlgorithm::NeuralOnnx, "Neural (ONNX)"),
+                        ] {
+                            if ui
+                                .selectable_label(active_normal_algo == algo, lbl)
+                                .clicked()
+                            {
+                                options.normal_algorithm = algo;
+                                match algo {
+                                    NormalAlgorithm::FromHeight(NormalFilterKernel::Sobel) => {
+                                        params.normal_kernel = NormalKernel::Sobel;
+                                        options.normal_kernel_override = None;
+                                        outcome.params_changed = true;
+                                    }
+                                    NormalAlgorithm::FromHeight(NormalFilterKernel::Scharr) => {
+                                        params.normal_kernel = NormalKernel::Scharr;
+                                        options.normal_kernel_override = None;
+                                        outcome.params_changed = true;
+                                    }
+                                    NormalAlgorithm::FromHeight(NormalFilterKernel::Prewitt) => {
+                                        options.normal_kernel_override =
+                                            Some(NormalFilterKernel::Prewitt);
+                                    }
+                                    NormalAlgorithm::MultiScale | NormalAlgorithm::NeuralOnnx => {
+                                        options.normal_kernel_override = None;
+                                    }
+                                }
+                                outcome.options_changed = true;
+                            }
+                        }
+                    });
             });
+            if options.normal_algorithm == NormalAlgorithm::NeuralOnnx {
+                ui.label(
+                    egui::RichText::new(
+                        "2D image-to-normal ONNX in models/ (falls back to Scharr if absent).",
+                    )
+                    .small()
+                    .color(pal.text_muted),
+                );
+            }
             outcome.params_changed |= ui
                 .checkbox(&mut params.normal_flip_y, "Flip Y (DX)")
                 .changed();
@@ -874,6 +967,46 @@ pub fn render_pbr_gen_tab_ex(
         outcome.params_changed = true;
         outcome.options_changed = true;
     }
+
+    // 8. Curvature & Edge Wear (collapsed by default)
+    vgui_panel_frame(pal, true).show(ui, |ui| {
+        egui::CollapsingHeader::new(
+            egui::RichText::new("CURVATURE & EDGE WEAR")
+                .strong()
+                .color(pal.accent),
+        )
+        .id_salt("pbr_sec_curvature")
+        .default_open(false)
+        .show(ui, |ui| {
+            slider_f32(
+                ui,
+                &mut options.curvature_strength,
+                d_opts.curvature_strength,
+                0.0..=4.0,
+                "Curvature Strength",
+                &mut outcome.options_changed,
+                &mut outcome.dragging_slider,
+            );
+            slider_f32(
+                ui,
+                &mut options.curvature_roughness_influence,
+                d_opts.curvature_roughness_influence,
+                -2.0..=2.0,
+                "Roughness Edge Wear",
+                &mut outcome.options_changed,
+                &mut outcome.dragging_slider,
+            );
+            slider_f32(
+                ui,
+                &mut options.curvature_diffuse_influence,
+                d_opts.curvature_diffuse_influence,
+                -2.0..=2.0,
+                "Diffuse Edge Tint",
+                &mut outcome.options_changed,
+                &mut outcome.dragging_slider,
+            );
+        });
+    });
 
     if outcome.params_changed {
         params.sanitize_finite();

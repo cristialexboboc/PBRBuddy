@@ -169,10 +169,54 @@ fn palette_ui_state_defaults_and_extract_controls() {
         });
     });
     assert!(find_exact_text_center(&out1.shapes, "Extract from Texture:").is_some());
-    let pos_32 = find_exact_text_center(&out1.shapes, "32").expect("32 button");
+    let pos_combo =
+        find_exact_text_center(&out1.shapes, "16 colors").expect("extract count combo");
     let pos_extract = find_exact_text_center(&out1.shapes, "Extract").expect("Extract button");
 
-    // Click "32"
+    // Open extract count combo and click "32 colors"
+    for pressed in [true, false] {
+        let mut r = egui::RawInput::default();
+        r.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 640.0)));
+        r.events.push(Event::PointerMoved(pos_combo));
+        r.events.push(Event::PointerButton {
+            pos: pos_combo,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = ctx.run(r, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_palette_panel(
+                    ui,
+                    &pal,
+                    &mut lib,
+                    &mut state,
+                    [255, 0, 0, 255],
+                    [0, 0, 0, 255],
+                    None,
+                    Some(ctx),
+                );
+            });
+        });
+    }
+    let mut r_popup = egui::RawInput::default();
+    r_popup.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 640.0)));
+    let out_popup = ctx.run(r_popup, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = render_palette_panel(
+                ui,
+                &pal,
+                &mut lib,
+                &mut state,
+                [255, 0, 0, 255],
+                [0, 0, 0, 255],
+                None,
+                Some(ctx),
+            );
+        });
+    });
+    let pos_32 =
+        find_exact_text_center(&out_popup.shapes, "32 colors").expect("32 colors option");
     for pressed in [true, false] {
         let mut r = egui::RawInput::default();
         r.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 640.0)));

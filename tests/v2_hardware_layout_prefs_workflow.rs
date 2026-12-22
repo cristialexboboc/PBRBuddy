@@ -1188,7 +1188,20 @@ fn r3_preferences_auto_persist_layout_and_on_exit_respects_remember_layout() {
 
     let ctx = egui::Context::default();
     let shapes = step_steady_frames(&mut app, &ctx, 1360.0, 840.0, Some(1.0), 2);
-    let split_v_pos = find_text_center(&shapes, "Split V").expect("Split V toolbar button");
+    let combo_h_pos = find_text_center(&shapes, "Split H").expect("Layout combo showing Split H");
+    for pressed in [true, false] {
+        let mut raw = make_raw_input(1360.0, 840.0, Some(1.0));
+        raw.events.push(Event::PointerMoved(combo_h_pos));
+        raw.events.push(Event::PointerButton {
+            pos: combo_h_pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = app.render_frame_with_input_for_test(&ctx, raw);
+    }
+    let shapes_v_popup = step_steady_frames(&mut app, &ctx, 1360.0, 840.0, Some(1.0), 1);
+    let split_v_pos = find_text_center(&shapes_v_popup, "Split V").expect("Split V layout option");
 
     let mut click_v = make_raw_input(1360.0, 840.0, Some(1.0));
     click_v.events.push(Event::PointerMoved(split_v_pos));
@@ -1237,7 +1250,20 @@ fn r3_preferences_auto_persist_layout_and_on_exit_respects_remember_layout() {
         .expect("save with remember_layout=false");
 
     let shapes2 = step_steady_frames(&mut app, &ctx, 1360.0, 840.0, Some(1.0), 1);
-    let split_h_pos = find_text_center(&shapes2, "Split H").expect("Split H toolbar button");
+    let combo_pos = find_text_center(&shapes2, "Split V").expect("Layout combo showing Split V");
+    for pressed in [true, false] {
+        let mut raw = make_raw_input(1360.0, 840.0, Some(1.0));
+        raw.events.push(Event::PointerMoved(combo_pos));
+        raw.events.push(Event::PointerButton {
+            pos: combo_pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = app.render_frame_with_input_for_test(&ctx, raw);
+    }
+    let shapes_popup = step_steady_frames(&mut app, &ctx, 1360.0, 840.0, Some(1.0), 1);
+    let split_h_pos = find_text_center(&shapes_popup, "Split H").expect("Split H layout option");
     let mut click_h = make_raw_input(1360.0, 840.0, Some(1.0));
     click_h.events.push(Event::PointerMoved(split_h_pos));
     click_h.events.push(Event::PointerButton {

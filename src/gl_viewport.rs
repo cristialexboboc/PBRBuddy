@@ -561,40 +561,53 @@ void main() {{
 
     vec2 uv = v_uv * u_tiling;
     if (u_parallax_enabled != 0 && u_parallax_scale > 0.0001) {{
-        vec3 view_ts = vec3(dot(view_dir, t), dot(view_dir, b), dot(view_dir, n));
+        vec3 raw_ts = vec3(dot(view_dir, t), dot(view_dir, b), dot(view_dir, n));
+        float ts_len = length(raw_ts);
+        vec3 view_ts = (ts_len > 1e-6) ? (raw_ts / ts_len) : vec3(0.0, 0.0, 1.0);
         float vz = max(view_ts.z, 0.15);
-        int safe_steps = clamp(u_parallax_steps, 1, 32);
-        float layer_depth = 1.0 / float(safe_steps);
+        int safe_steps = clamp(u_parallax_steps, 4, 32);
+        float min_layers = float(max(4, safe_steps / 2));
+        float max_layers = float(safe_steps);
+        float num_layers = mix(max_layers, min_layers, clamp(abs(view_ts.z), 0.0, 1.0));
+        float layer_depth = 1.0 / num_layers;
         vec2 p_dir = (view_ts.xy / vz) * u_parallax_scale;
         vec2 delta_uv = p_dir * layer_depth;
 
         vec2 cur_uv = uv;
         float cur_layer = 0.0;
         float cur_depth = 1.0 - textureLod(u_ormh, cur_uv, 0.0).a;
-        vec2 prev_uv = cur_uv;
-        float prev_layer = 0.0;
-        float prev_depth = cur_depth;
+        int max_iter = int(ceil(num_layers));
 
         for (int i = 0; i < 32; i++) {{
-            if (i >= u_parallax_steps) {{
+            if (i >= u_parallax_steps || i >= max_iter) {{
                 break;
             }}
             if (cur_layer >= cur_depth) {{
                 break;
             }}
-            prev_uv = cur_uv;
-            prev_layer = cur_layer;
-            prev_depth = cur_depth;
             cur_uv -= delta_uv;
             cur_layer += layer_depth;
             cur_depth = 1.0 - textureLod(u_ormh, cur_uv, 0.0).a;
         }}
 
-        float after_depth = cur_depth - cur_layer;
-        float before_depth = prev_depth - prev_layer;
-        float denom = after_depth - before_depth;
-        float weight = (abs(denom) > 1e-5) ? clamp(after_depth / denom, 0.0, 1.0) : 0.0;
-        uv = mix(cur_uv, prev_uv, weight);
+        // Godot-style Deep Parallax binary search refinement (6 iterations)
+        vec2 half_delta = delta_uv * 0.5;
+        float half_layer = layer_depth * 0.5;
+        cur_uv += half_delta;
+        cur_layer -= half_layer;
+        for (int j = 0; j < 6; j++) {{
+            half_delta *= 0.5;
+            half_layer *= 0.5;
+            cur_depth = 1.0 - textureLod(u_ormh, cur_uv, 0.0).a;
+            if (cur_depth > cur_layer) {{
+                cur_uv -= half_delta;
+                cur_layer += half_layer;
+            }} else {{
+                cur_uv += half_delta;
+                cur_layer -= half_layer;
+            }}
+        }}
+        uv = cur_uv;
     }}
 
     vec3 diff = texture(u_diffuse, uv).rgb;

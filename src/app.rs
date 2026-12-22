@@ -743,6 +743,7 @@ pub struct PbrBuddyApp {
 
     last_raw_pressure: f32,
     rmb_held_3d: bool,
+    orbit_cursor_locked: bool,
     last_3d_render_size: [u32; 2],
     pub last_mesh_warnings: Vec<String>,
     pub status_hint: String,
@@ -985,6 +986,7 @@ impl PbrBuddyApp {
 
             last_raw_pressure: 1.0,
             rmb_held_3d: false,
+            orbit_cursor_locked: false,
             last_3d_render_size: [360, 320],
             last_mesh_warnings: Vec::new(),
             status_hint: "Ready — Paint on the 2D canvas or tweak PBR Gen sliders for live updates."
@@ -4966,16 +4968,27 @@ impl PbrBuddyApp {
 
                     ui.separator();
                     ui.label(egui::RichText::new("Layout:").color(pal.text_muted));
-                    for (mode, lbl) in [
-                        (WorkspaceLayoutMode::SplitHorizontal, "Split H"),
-                        (WorkspaceLayoutMode::SplitVertical, "Split V"),
-                        (WorkspaceLayoutMode::Viewport3DOnly, "3D"),
-                        (WorkspaceLayoutMode::Viewport2DOnly, "2D"),
-                    ] {
-                        if vgui_button(ui, lbl, app.layout_mode == mode, pal).clicked() {
-                            app.set_layout_mode(mode);
-                        }
-                    }
+                    let layout_lbl = match app.layout_mode {
+                        WorkspaceLayoutMode::SplitHorizontal => "Split H",
+                        WorkspaceLayoutMode::SplitVertical => "Split V",
+                        WorkspaceLayoutMode::Viewport3DOnly => "3D",
+                        WorkspaceLayoutMode::Viewport2DOnly => "2D",
+                    };
+                    egui::ComboBox::from_id_salt("top_layout_combo")
+                        .selected_text(layout_lbl)
+                        .width(68.0)
+                        .show_ui(ui, |ui| {
+                            for (mode, lbl) in [
+                                (WorkspaceLayoutMode::SplitHorizontal, "Split H"),
+                                (WorkspaceLayoutMode::SplitVertical, "Split V"),
+                                (WorkspaceLayoutMode::Viewport3DOnly, "3D"),
+                                (WorkspaceLayoutMode::Viewport2DOnly, "2D"),
+                            ] {
+                                if ui.selectable_label(app.layout_mode == mode, lbl).clicked() {
+                                    app.set_layout_mode(mode);
+                                }
+                            }
+                        });
 
                     if app.tools_panel_dock == PanelDockMode::Hidden {
                         if vgui_button(ui, "+ Tools", false, pal)
@@ -5014,7 +5027,7 @@ impl PbrBuddyApp {
 
                     ui.separator();
                     ui.label(egui::RichText::new("Solo:").color(pal.text_muted));
-                    for (ch, lbl) in [
+                    let solo_options = [
                         (ChannelId::Final, "1:Final"),
                         (ChannelId::Diffuse, "2:Diff"),
                         (ChannelId::Height, "3:Hgt"),
@@ -5023,11 +5036,22 @@ impl PbrBuddyApp {
                         (ChannelId::Metallic, "6:Met"),
                         (ChannelId::Ao, "7:AO"),
                         (ChannelId::Emission, "8:Emi"),
-                    ] {
-                        if vgui_button(ui, lbl, app.viewport.solo == ch, pal).clicked() {
-                            app.set_solo(ch);
-                        }
-                    }
+                    ];
+                    let active_solo_lbl = solo_options
+                        .iter()
+                        .find(|(ch, _)| *ch == app.viewport.solo)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("1:Final");
+                    egui::ComboBox::from_id_salt("top_solo_combo")
+                        .selected_text(active_solo_lbl)
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            for (ch, lbl) in solo_options {
+                                if ui.selectable_label(app.viewport.solo == ch, lbl).clicked() {
+                                    app.set_solo(ch);
+                                }
+                            }
+                        });
                 };
                 if narrow_win {
                     egui::ScrollArea::horizontal()
@@ -5050,29 +5074,32 @@ impl PbrBuddyApp {
         current_mode: PanelDockMode,
     ) -> Option<PanelDockMode> {
         let mut next_mode = None;
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(title)
                     .small()
                     .strong()
                     .color(pal.accent),
             );
-            for (mode, lbl, tip) in [
-                (PanelDockMode::DockLeft, "L", "Dock to left side"),
-                (PanelDockMode::DockRight, "R", "Dock to right side"),
-                (PanelDockMode::Floating, "Float", "Undock into movable window"),
-                (PanelDockMode::Hidden, "×", "Hide panel (restore from View/toolbar)"),
-            ] {
-                if mode == PanelDockMode::Floating && current_mode == PanelDockMode::Floating {
-                    continue;
-                }
-                if vgui_button(ui, lbl, current_mode == mode, pal)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    next_mode = Some(mode);
-                }
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("Dock ▾", |ui| {
+                    for (mode, lbl) in [
+                        (PanelDockMode::DockLeft, "Dock Left"),
+                        (PanelDockMode::DockRight, "Dock Right"),
+                        (PanelDockMode::Floating, "Float Window"),
+                        (PanelDockMode::Hidden, "Hide Panel"),
+                    ] {
+                        if mode == PanelDockMode::Floating && current_mode == PanelDockMode::Floating
+                        {
+                            continue;
+                        }
+                        if ui.selectable_label(current_mode == mode, lbl).clicked() {
+                            next_mode = Some(mode);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
         });
         ui.separator();
         next_mode
@@ -5289,16 +5316,12 @@ impl PbrBuddyApp {
                             (BrushTool::Mask, "Mask", "Mask Brush (M)"),
                             (BrushTool::FloodFill, "Fill", "Flood Fill Bucket (G)"),
                             (BrushTool::Eyedropper, "Picker", "Eyedropper (I / Alt+Click)"),
-                            (BrushTool::Line, "Line", "Straight Line (L)"),
-                            (BrushTool::Rect, "Rect", "Rectangle (U)"),
-                            (BrushTool::Ellipse, "Ellipse", "Ellipse (O)"),
                             (BrushTool::Smudge, "Smudge", "Smudge Blend (J)"),
-                            (BrushTool::Gradient, "Grad", "Linear Gradient (K)"),
                             (BrushTool::SelectRect, "Select", "Rectangular Marquee Selection (T)"),
                             (BrushTool::CloneStamp, "Clone", "Clone Stamp (C, Alt+Click source)"),
                         ];
                         let (cols, _cell_w) =
-                            adaptive_grid_columns(ui.available_width(), 52.0, 3, 3.0);
+                            adaptive_grid_columns(ui.available_width(), 44.0, 4, 3.0);
                         egui::Grid::new("tool_grid")
                             .num_columns(cols)
                             .min_col_width(0.0)
@@ -5316,6 +5339,30 @@ impl PbrBuddyApp {
                                         ui.end_row();
                                     }
                                 }
+                                let shape_lbl = match self.active_tool {
+                                    BrushTool::Line => "Line ▾",
+                                    BrushTool::Rect => "Rect ▾",
+                                    BrushTool::Ellipse => "Ellipse ▾",
+                                    BrushTool::Gradient => "Grad ▾",
+                                    _ => "Shapes ▾",
+                                };
+                                ui.menu_button(shape_lbl, |ui| {
+                                    for (tool, lbl) in [
+                                        (BrushTool::Line, "Straight Line (L)"),
+                                        (BrushTool::Rect, "Rectangle (U)"),
+                                        (BrushTool::Ellipse, "Ellipse (O)"),
+                                        (BrushTool::Gradient, "Linear Gradient (K)"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.active_tool == tool, lbl)
+                                            .clicked()
+                                        {
+                                            self.finish_active_stroke();
+                                            self.active_tool = tool;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             });
                     });
 
@@ -5676,82 +5723,111 @@ impl PbrBuddyApp {
 
                     ui.add_space(4.0);
 
-                    // 4. Tablet / Pen Pressure Settings
+                    // 4. Tablet / Pen Pressure Settings (collapsible, collapsed by default)
                     vgui_panel_frame(pal, true).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("TABLET PRESSURE")
-                                    .strong()
-                                    .color(pal.accent),
+                        let tab_id = ui.make_persistent_id("left_tablet_pressure_sec");
+                        let mut tab_state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                tab_id,
+                                false,
                             );
+                        ui.horizontal(|ui| {
+                            let glyph = if tab_state.is_open() { "[-]" } else { "[+]" };
+                            if vgui_button(ui, glyph, false, pal).clicked() {
+                                tab_state.toggle(ui);
+                            }
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new("TABLET PRESSURE")
+                                            .strong()
+                                            .color(pal.accent),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                tab_state.toggle(ui);
+                            }
                             let eff = self.tablet.effective_pressure(self.last_raw_pressure);
                             ui.label(
                                 egui::RichText::new(format!("P:{eff:.2}"))
                                     .monospace()
+                                    .small()
                                     .color(pal.accent),
                             );
                         });
-                        ui.separator();
+                        tab_state.show_body_unindented(ui, |ui| {
+                            ui.separator();
 
-                        // Live pressure curve plot (responsive width)
-                        let curve_w = ui.available_width().max(1.0);
-                        let (curve_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(curve_w, 44.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(curve_rect, Rounding::ZERO, pal.bg_deep);
-                        paint_sunken_bevel(ui.painter(), curve_rect, pal);
-                        let steps = 20;
-                        let mut pts = Vec::with_capacity(steps + 1);
-                        for s in 0..=steps {
-                            let t = s as f32 / steps as f32;
-                            let y_val = t.powf(self.tablet.curve_gamma.clamp(0.1, 4.0));
-                            let px = curve_rect.min.x + 4.0 + t * (curve_rect.width() - 8.0);
-                            let py = curve_rect.max.y - 4.0 - y_val * (curve_rect.height() - 8.0);
-                            pts.push(Pos2::new(px, py));
-                        }
-                        ui.painter()
-                            .add(egui::Shape::line(pts, Stroke::new(1.5_f32, pal.accent)));
+                            // Live pressure curve plot (responsive width)
+                            let curve_w = ui.available_width().max(1.0);
+                            let (curve_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(curve_w, 44.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(curve_rect, Rounding::ZERO, pal.bg_deep);
+                            paint_sunken_bevel(ui.painter(), curve_rect, pal);
+                            let steps = 20;
+                            let mut pts = Vec::with_capacity(steps + 1);
+                            for s in 0..=steps {
+                                let t = s as f32 / steps as f32;
+                                let y_val = t.powf(self.tablet.curve_gamma.clamp(0.1, 4.0));
+                                let px = curve_rect.min.x + 4.0 + t * (curve_rect.width() - 8.0);
+                                let py =
+                                    curve_rect.max.y - 4.0 - y_val * (curve_rect.height() - 8.0);
+                                pts.push(Pos2::new(px, py));
+                            }
+                            ui.painter()
+                                .add(egui::Shape::line(pts, Stroke::new(1.5_f32, pal.accent)));
 
-                        ui.checkbox(&mut self.tablet.pressure_to_size, "Pressure -> Size");
-                        if self.tablet.pressure_to_size {
+                            ui.checkbox(&mut self.tablet.pressure_to_size, "Pressure -> Size");
+                            if self.tablet.pressure_to_size {
+                                ui.horizontal(|ui| {
+                                    ui.label("Min Size");
+                                    ui.add(egui::Slider::new(
+                                        &mut self.tablet.min_size_scale,
+                                        0.05..=1.0,
+                                    ));
+                                });
+                            }
+                            ui.checkbox(
+                                &mut self.tablet.pressure_to_opacity,
+                                "Pressure -> Opacity",
+                            );
+                            if self.tablet.pressure_to_opacity {
+                                ui.horizontal(|ui| {
+                                    ui.label("Min Opac");
+                                    ui.add(egui::Slider::new(
+                                        &mut self.tablet.min_opacity_scale,
+                                        0.05..=1.0,
+                                    ));
+                                });
+                            }
                             ui.horizontal(|ui| {
-                                ui.label("Min Size");
+                                ui.label("Smooth");
+                                ui.add(egui::Slider::new(&mut self.tablet.smoothing, 0.0..=0.95));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Gamma");
                                 ui.add(egui::Slider::new(
-                                    &mut self.tablet.min_size_scale,
-                                    0.05..=1.0,
+                                    &mut self.tablet.curve_gamma,
+                                    0.2..=3.0,
                                 ));
                             });
-                        }
-                        ui.checkbox(&mut self.tablet.pressure_to_opacity, "Pressure -> Opacity");
-                        if self.tablet.pressure_to_opacity {
-                            ui.horizontal(|ui| {
-                                ui.label("Min Opac");
-                                ui.add(egui::Slider::new(
-                                    &mut self.tablet.min_opacity_scale,
-                                    0.05..=1.0,
-                                ));
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Smooth");
-                            ui.add(egui::Slider::new(&mut self.tablet.smoothing, 0.0..=0.95));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Gamma");
-                            ui.add(egui::Slider::new(&mut self.tablet.curve_gamma, 0.2..=3.0));
-                        });
 
-                        let mut override_on = self.tablet.manual_pressure_override.is_some();
-                        if ui
-                            .checkbox(&mut override_on, "Manual Pressure Test")
-                            .changed()
-                        {
-                            self.tablet.manual_pressure_override =
-                                if override_on { Some(0.65) } else { None };
-                        }
-                        if let Some(ref mut ov) = self.tablet.manual_pressure_override {
-                            ui.add(egui::Slider::new(ov, 0.0..=1.0).text("Pressure"));
-                        }
+                            let mut override_on = self.tablet.manual_pressure_override.is_some();
+                            if ui
+                                .checkbox(&mut override_on, "Manual Pressure Test")
+                                .changed()
+                            {
+                                self.tablet.manual_pressure_override =
+                                    if override_on { Some(0.65) } else { None };
+                            }
+                            if let Some(ref mut ov) = self.tablet.manual_pressure_override {
+                                ui.add(egui::Slider::new(ov, 0.0..=1.0).text("Pressure"));
+                            }
+                        });
                     });
     }
 
@@ -5864,80 +5940,93 @@ impl PbrBuddyApp {
     fn render_tab_layers(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let mut stack_changed = false;
 
-        // Layer action buttons
+        // Layer action bar (compact dropdowns)
         ui.horizontal_wrapped(|ui| {
-            if vgui_button(ui, "+Base", false, pal).clicked() {
-                let ctx = ui.ctx().clone();
-                self.action_import_base_texture(true, Some(&ctx));
-            }
-            if vgui_button(ui, "+Paint", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                let n = self.layers.layers.len() + 1;
-                self.layers
-                    .add_paint_layer(format!("Paint Layer {n}"), ChannelMask::all());
-                self.sync_selection_after_layer_change();
-                stack_changed = true;
-            }
-            if vgui_button(ui, "+Fill", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                let mat = self.paint_material.clone();
-                self.layers
-                    .add_fill_layer("Fill Material", mat, ChannelMask::all());
-                self.sync_selection_after_layer_change();
-                stack_changed = true;
-            }
-            if vgui_button(ui, "+Filter", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                self.layers.add_filter_layer(
-                    "Retro Filter Pass",
-                    self.retro_filters.clone(),
-                    ChannelMask::all(),
-                );
-                self.sync_selection_after_layer_change();
-                stack_changed = true;
-            }
+            ui.menu_button("+ Add ▾", |ui| {
+                if ui.button("Paint Layer").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    let n = self.layers.layers.len() + 1;
+                    self.layers
+                        .add_paint_layer(format!("Paint Layer {n}"), ChannelMask::all());
+                    self.sync_selection_after_layer_change();
+                    stack_changed = true;
+                    ui.close_menu();
+                }
+                if ui.button("Fill Material Layer").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    let mat = self.paint_material.clone();
+                    self.layers
+                        .add_fill_layer("Fill Material", mat, ChannelMask::all());
+                    self.sync_selection_after_layer_change();
+                    stack_changed = true;
+                    ui.close_menu();
+                }
+                if ui.button("Retro Filter Pass").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    self.layers.add_filter_layer(
+                        "Retro Filter Pass",
+                        self.retro_filters.clone(),
+                        ChannelMask::all(),
+                    );
+                    self.sync_selection_after_layer_change();
+                    stack_changed = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Base Layer from Image...").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.action_import_base_texture(true, Some(&ctx));
+                    ui.close_menu();
+                }
+            });
 
             let has_mask = self
                 .layers
                 .selected_layer()
                 .map(|l| l.mask.is_some())
                 .unwrap_or(false);
-            if has_mask {
-                if vgui_button(ui, "-Mask", false, pal).clicked() {
+            ui.menu_button("Mask ▾", |ui| {
+                if has_mask {
+                    if ui.button("Remove Mask").clicked() {
+                        self.history.push_snapshot(&self.layers);
+                        self.layers.remove_mask(self.layers.selected_index);
+                        self.edit_mask = false;
+                        stack_changed = true;
+                        ui.close_menu();
+                    }
+                } else if ui.button("Add White Mask").clicked() {
                     self.history.push_snapshot(&self.layers);
-                    self.layers.remove_mask(self.layers.selected_index);
-                    self.edit_mask = false;
+                    self.layers.add_mask(self.layers.selected_index, 255);
                     stack_changed = true;
+                    ui.close_menu();
                 }
-            } else if vgui_button(ui, "+Mask", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                self.layers.add_mask(self.layers.selected_index, 255);
-                stack_changed = true;
-            }
-
-            if vgui_button(ui, "Dup", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                self.layers.duplicate_layer(self.layers.selected_index);
-                self.sync_selection_after_layer_change();
-                stack_changed = true;
-            }
+                ui.separator();
+                for (src, lbl) in [
+                    (crate::types::MaskSourceChannel::Luma, "Fill Mask from Luma"),
+                    (crate::types::MaskSourceChannel::Height, "Fill Mask from Height"),
+                    (crate::types::MaskSourceChannel::Ao, "Fill Mask from AO"),
+                    (crate::types::MaskSourceChannel::Curvature, "Fill Mask from Curvature"),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        self.history.push_snapshot(&self.layers);
+                        if self.layers.fill_mask_from_channel(
+                            self.layers.selected_index,
+                            src,
+                            &self.cached_maps,
+                        ) {
+                            stack_changed = true;
+                        } else {
+                            self.history.undo_stack.pop();
+                        }
+                        ui.close_menu();
+                    }
+                }
+            });
 
             let can_clear = self
                 .layers
                 .selected_layer()
                 .is_some_and(|l| l.kind == LayerKind::Paint);
-            if ui
-                .add_enabled(can_clear, egui::Button::new("Clear"))
-                .clicked()
-            {
-                self.history.push_snapshot(&self.layers);
-                if self.layers.clear_paint_layer(self.layers.selected_index) {
-                    stack_changed = true;
-                } else {
-                    self.history.undo_stack.pop();
-                }
-            }
-
             let idx = self.layers.selected_index;
             let can_merge = idx > 0
                 && idx < self.layers.layers.len()
@@ -5949,46 +6038,74 @@ impl PbrBuddyApp {
                     self.layers.layers[idx - 1].kind,
                     LayerKind::Paint | LayerKind::Base
                 );
-            if ui
-                .add_enabled(can_merge, egui::Button::new("Merge Down"))
-                .clicked()
-            {
-                self.history.push_snapshot(&self.layers);
-                if self.layers.merge_down(idx) {
+            ui.menu_button("Ops ▾", |ui| {
+                if ui.button("Duplicate Layer").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    self.layers.duplicate_layer(self.layers.selected_index);
                     self.sync_selection_after_layer_change();
                     stack_changed = true;
-                } else {
-                    self.history.undo_stack.pop();
+                    ui.close_menu();
                 }
-            }
+                if ui
+                    .add_enabled(can_clear, egui::Button::new("Clear Paint Layer"))
+                    .clicked()
+                {
+                    self.history.push_snapshot(&self.layers);
+                    if self.layers.clear_paint_layer(self.layers.selected_index) {
+                        stack_changed = true;
+                    } else {
+                        self.history.undo_stack.pop();
+                    }
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(can_merge, egui::Button::new("Merge Down"))
+                    .clicked()
+                {
+                    self.history.push_snapshot(&self.layers);
+                    if self.layers.merge_down(idx) {
+                        self.sync_selection_after_layer_change();
+                        stack_changed = true;
+                    } else {
+                        self.history.undo_stack.pop();
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Solo Selected Layer").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    self.layers.solo_layer(self.layers.selected_index);
+                    stack_changed = true;
+                    ui.close_menu();
+                }
+                if ui.button("Show All Layers").clicked() {
+                    self.history.push_snapshot(&self.layers);
+                    self.layers.show_all_layers();
+                    stack_changed = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.layers.layers.len() > 1,
+                        egui::Button::new("Flatten Visible"),
+                    )
+                    .clicked()
+                {
+                    self.history.push_snapshot(&self.layers);
+                    if self.layers.flatten_visible(&self.channel_params) {
+                        self.sync_selection_after_layer_change();
+                        stack_changed = true;
+                    } else {
+                        self.history.undo_stack.pop();
+                    }
+                    ui.close_menu();
+                }
+            });
 
-            if vgui_button(ui, "Solo", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                self.layers.solo_layer(self.layers.selected_index);
-                stack_changed = true;
-            }
-            if vgui_button(ui, "Show All", false, pal).clicked() {
-                self.history.push_snapshot(&self.layers);
-                self.layers.show_all_layers();
-                stack_changed = true;
-            }
             if ui
-                .add_enabled(
-                    self.layers.layers.len() > 1,
-                    egui::Button::new("Flatten"),
-                )
+                .add_enabled(self.layers.layers.len() > 1, egui::Button::new("Del"))
                 .clicked()
             {
-                self.history.push_snapshot(&self.layers);
-                if self.layers.flatten_visible(&self.channel_params) {
-                    self.sync_selection_after_layer_change();
-                    stack_changed = true;
-                } else {
-                    self.history.undo_stack.pop();
-                }
-            }
-
-            if vgui_button(ui, "Del", false, pal).clicked() && self.layers.layers.len() > 1 {
                 self.history.push_snapshot(&self.layers);
                 self.layers.remove_layer(self.layers.selected_index);
                 self.sync_selection_after_layer_change();
@@ -6443,19 +6560,20 @@ impl PbrBuddyApp {
                 .changed();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Grid:");
-                for sz in [16u32, 32, 64, 96, 128] {
-                    if vgui_button(
-                        ui,
-                        &format!("{sz}"),
-                        self.retro_filters.pixel_size == sz,
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.retro_filters.pixel_size = sz;
-                        changed = true;
-                    }
-                }
+                egui::ComboBox::from_id_salt("retro_pixelizer_grid_combo")
+                    .selected_text(format!("{}x{}", self.retro_filters.pixel_size, self.retro_filters.pixel_size))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for sz in [16u32, 32, 64, 96, 128] {
+                            if ui
+                                .selectable_label(self.retro_filters.pixel_size == sz, format!("{sz}x{sz}"))
+                                .clicked()
+                            {
+                                self.retro_filters.pixel_size = sz;
+                                changed = true;
+                            }
+                        }
+                    });
             });
         });
 
@@ -7213,10 +7331,10 @@ impl PbrBuddyApp {
             ui.spacing_mut().slider_width = (pane_rect.width() * 0.28).clamp(36.0, 96.0);
             let combo_w = (pane_rect.width() * 0.34).clamp(48.0, 92.0);
             let narrow_3d = pane_rect.width() < 520.0;
-            // Header row
-            let render_3d_row1 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
+            // Compact single-row 3D viewport header
+            let render_3d_header = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
                 ui.label(
-                    egui::RichText::new("3D PBR Viewport")
+                    egui::RichText::new("3D PBR")
                         .strong()
                         .color(pal.accent),
                 );
@@ -7227,7 +7345,7 @@ impl PbrBuddyApp {
                     .unwrap_or_else(|| format!("{:?}", app.viewport.mesh_primitive));
                 egui::ComboBox::from_id_salt("mesh_combo")
                     .selected_text(mesh_lbl)
-                    .width(combo_w)
+                    .width(combo_w.min(84.0))
                     .show_ui(ui, |ui| {
                         for prim in [
                             MeshPrimitive::Cube,
@@ -7245,97 +7363,255 @@ impl PbrBuddyApp {
                                 app.select_primitive(prim);
                             }
                         }
+                        ui.separator();
+                        if ui.button("Import .obj / .glb / .gltf...").clicked() {
+                            app.action_import_model(Some(ctx));
+                        }
                     });
 
-                if vgui_button(ui, "Import .obj/.glb", false, pal).clicked() {
-                    app.action_import_model(Some(ctx));
-                }
-
-                if vgui_button(ui, "Frame", false, pal)
-                    .on_hover_text("Frame active 3D mesh bounds")
-                    .clicked()
-                {
-                    if let Some((min_v, max_v)) = compute_scene_bounds(&app.meshes) {
-                        app.viewport.camera.frame_bounds(min_v, max_v);
-                        app.dirty_3d_tex = true;
-                        app.status_hint = "Framed 3D mesh.".to_string();
+                ui.menu_button("Camera ▾", |ui| {
+                    if ui.button("Frame Mesh (F)").clicked() {
+                        if let Some((min_v, max_v)) = compute_scene_bounds(&app.meshes) {
+                            app.viewport.camera.frame_bounds(min_v, max_v);
+                            app.dirty_3d_tex = true;
+                            app.status_hint = "Framed 3D mesh.".to_string();
+                        }
+                        ui.close_menu();
                     }
-                }
-
-                egui::ComboBox::from_id_salt("light_combo")
-                    .selected_text(format!("{:?}", app.viewport.light_preset))
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        for preset in [
-                            LightPreset::Studio,
-                            LightPreset::Hl2Warm,
-                            LightPreset::IndustrialCool,
-                            LightPreset::Unlit,
-                            LightPreset::Custom,
-                        ] {
-                            if ui
-                                .selectable_label(
-                                    app.viewport.light_preset == preset,
-                                    format!("{preset:?}"),
-                                )
-                                .clicked()
-                            {
-                                app.viewport.apply_light_preset(preset);
+                    if ui.button("Reset Camera (R)").clicked() {
+                        app.viewport.camera.reset();
+                        app.dirty_3d_tex = true;
+                        ui.close_menu();
+                    }
+                    let proj_lbl = match app.viewport.camera.projection {
+                        ProjectionMode::Perspective => "Projection: Perspective (switch to Ortho)",
+                        ProjectionMode::Orthographic => "Projection: Ortho (switch to Persp)",
+                    };
+                    if ui.button(proj_lbl).clicked() {
+                        app.viewport.camera.projection = match app.viewport.camera.projection {
+                            ProjectionMode::Perspective => ProjectionMode::Orthographic,
+                            ProjectionMode::Orthographic => ProjectionMode::Perspective,
+                        };
+                        app.dirty_3d_tex = true;
+                    }
+                    let nav_lbl = match app.viewport.camera.nav_mode {
+                        NavMode::Orbit => "Nav: Orbit (switch to Fly)",
+                        NavMode::Fly => "Nav: Fly (switch to Orbit)",
+                    };
+                    if ui.button(nav_lbl).clicked() {
+                        app.viewport.camera.toggle_nav_mode();
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui.checkbox(&mut app.viewport.auto_rotate, "Auto-Spin").changed() {}
+                    if app.viewport.auto_rotate {
+                        ui.add(
+                            egui::Slider::new(
+                                &mut app.viewport_options.auto_rotate_speed,
+                                -3.0..=3.0,
+                            )
+                            .text("Spin Speed"),
+                        );
+                    }
+                    if app.viewport.camera.projection == ProjectionMode::Perspective {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut app.viewport.camera.fov_deg, 20.0..=110.0)
+                                    .text("FOV")
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            app.dirty_3d_tex = true;
+                        }
+                    } else if ui
+                        .add(
+                            egui::Slider::new(&mut app.viewport.camera.ortho_scale, 0.25..=10.0)
+                                .text("Ortho Scale"),
+                        )
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("View Presets").small().color(pal.text_muted));
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in crate::camera::CameraPreset::ALL {
+                            if vgui_button(ui, preset.label(), false, pal).clicked() {
+                                app.viewport.camera.apply_preset(preset);
                                 app.dirty_3d_tex = true;
                             }
                         }
                     });
+                });
 
-                let proj_lbl = match app.viewport.camera.projection {
-                    ProjectionMode::Perspective => "Persp",
-                    ProjectionMode::Orthographic => "Ortho",
-                };
-                if vgui_button(
-                    ui,
-                    proj_lbl,
-                    app.viewport.camera.projection == ProjectionMode::Orthographic,
-                    pal,
-                )
-                .clicked()
-                {
-                    app.viewport.camera.projection = match app.viewport.camera.projection {
-                        ProjectionMode::Perspective => ProjectionMode::Orthographic,
-                        ProjectionMode::Orthographic => ProjectionMode::Perspective,
-                    };
-                    app.dirty_3d_tex = true;
-                }
+                ui.menu_button("Lighting ▾", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Light:");
+                        egui::ComboBox::from_id_salt("light_combo")
+                            .selected_text(format!("{:?}", app.viewport.light_preset))
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    LightPreset::Studio,
+                                    LightPreset::Hl2Warm,
+                                    LightPreset::IndustrialCool,
+                                    LightPreset::Unlit,
+                                    LightPreset::Custom,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            app.viewport.light_preset == preset,
+                                            format!("{preset:?}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.viewport.apply_light_preset(preset);
+                                        app.dirty_3d_tex = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Env:");
+                        egui::ComboBox::from_id_salt("env_preset_combo")
+                            .selected_text(app.viewport.env_preset.label())
+                            .show_ui(ui, |ui| {
+                                for preset in EnvironmentPreset::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            app.viewport.env_preset == preset,
+                                            preset.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.apply_environment_preset(preset);
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.viewport_options.exposure, 0.2..=4.0)
+                                .text("Exposure"),
+                        )
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut app.viewport_options.ambient_strength,
+                                0.0..=1.5,
+                            )
+                            .text("Ambient"),
+                        )
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut app.viewport_options.env_rotation,
+                                -std::f32::consts::PI..=std::f32::consts::PI,
+                            )
+                            .text("Env Rot"),
+                        )
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut app.viewport.light_azimuth,
+                                -std::f32::consts::PI..=std::f32::consts::PI,
+                            )
+                            .text("Azimuth"),
+                        )
+                        .changed()
+                    {
+                        if app.viewport.light_preset != LightPreset::Unlit {
+                            app.viewport.light_preset = LightPreset::Custom;
+                        }
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.viewport.light_elevation, -1.45..=1.45)
+                                .text("Elevation"),
+                        )
+                        .changed()
+                    {
+                        if app.viewport.light_preset != LightPreset::Unlit {
+                            app.viewport.light_preset = LightPreset::Custom;
+                        }
+                        app.dirty_3d_tex = true;
+                    }
+                });
 
-                let nav_lbl = match app.viewport.camera.nav_mode {
-                    NavMode::Orbit => "Orbit",
-                    NavMode::Fly => "Fly",
-                };
-                if vgui_button(
-                    ui,
-                    nav_lbl,
-                    app.viewport.camera.nav_mode == NavMode::Fly,
-                    pal,
-                )
-                .clicked()
-                {
-                    app.viewport.camera.toggle_nav_mode();
-                    app.dirty_3d_tex = true;
-                }
+                ui.menu_button("Display ▾", |ui| {
+                    if ui.checkbox(&mut app.viewport.show_wireframe, "Wireframe").changed() {
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .checkbox(&mut app.viewport_options.uv_checker_overlay, "UV Checker")
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                    }
+                    if ui
+                        .checkbox(&mut app.viewport.parallax_enabled, "POM (Parallax)")
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                        app.mark_project_dirty();
+                    }
+                    if app.viewport.parallax_enabled {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut app.viewport.parallax_scale, 0.0..=0.15)
+                                    .step_by(0.005)
+                                    .text("POM Depth"),
+                            )
+                            .changed()
+                        {
+                            app.dirty_3d_tex = true;
+                            app.mark_project_dirty();
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut app.viewport.parallax_steps, 4..=32)
+                                    .text("POM Layers"),
+                            )
+                            .changed()
+                        {
+                            app.dirty_3d_tex = true;
+                            app.mark_project_dirty();
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut app.viewport.tiling, 1.0..=4.0)
+                                .step_by(1.0)
+                                .text("UV Tile"),
+                        )
+                        .changed()
+                    {
+                        app.dirty_3d_tex = true;
+                        app.mark_project_dirty();
+                    }
+                });
 
-                if vgui_button(ui, "Spin", app.viewport.auto_rotate, pal).clicked() {
-                    app.viewport.auto_rotate = !app.viewport.auto_rotate;
-                }
-                if vgui_button(ui, "Wire", app.viewport.show_wireframe, pal).clicked() {
-                    app.viewport.show_wireframe = !app.viewport.show_wireframe;
-                    app.dirty_3d_tex = true;
-                }
-                if vgui_button(ui, "UV Check", app.viewport_options.uv_checker_overlay, pal)
-                    .on_hover_text("Toggle UV checker pattern on 3D mesh")
+                if vgui_button(ui, "POM", app.viewport.parallax_enabled, pal)
+                    .on_hover_text("Toggle Godot-style Deep Height Parallax (POM)")
                     .clicked()
                 {
-                    app.viewport_options.uv_checker_overlay =
-                        !app.viewport_options.uv_checker_overlay;
+                    app.viewport.parallax_enabled = !app.viewport.parallax_enabled;
                     app.dirty_3d_tex = true;
+                    app.mark_project_dirty();
                 }
+
                 if vgui_button(ui, "Paint 3D", app.paint_3d_enabled, pal)
                     .on_hover_text("Paint directly on 3D mesh with LMB (Alt+LMB/MMB/RMB orbits)")
                     .clicked()
@@ -7353,118 +7629,6 @@ impl PbrBuddyApp {
                 {
                     app.trigger_screenshot_3d(Some(ctx));
                 }
-            };
-            if narrow_3d {
-                egui::ScrollArea::horizontal()
-                    .id_salt("pane_3d_row1_scroll")
-                    .min_scrolled_width(0.0)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| render_3d_row1(ui, self));
-                    });
-            } else {
-                ui.horizontal_wrapped(|ui| render_3d_row1(ui, self));
-            }
-
-            // Camera Presets + Lighting / Environment / POM / UV Tiling sub-bar
-            let render_3d_row2 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
-                for preset in crate::camera::CameraPreset::ALL {
-                    if vgui_button(ui, preset.label(), false, pal).clicked() {
-                        app.viewport.camera.apply_preset(preset);
-                        app.dirty_3d_tex = true;
-                    }
-                }
-                ui.separator();
-                egui::ComboBox::from_id_salt("env_preset_combo")
-                    .selected_text(app.viewport.env_preset.label())
-                    .width(combo_w.max(112.0))
-                    .show_ui(ui, |ui| {
-                        for preset in EnvironmentPreset::ALL {
-                            if ui
-                                .selectable_label(
-                                    app.viewport.env_preset == preset,
-                                    preset.label(),
-                                )
-                                .clicked()
-                            {
-                                app.apply_environment_preset(preset);
-                            }
-                        }
-                    });
-                if vgui_button(ui, "POM", app.viewport.parallax_enabled, pal)
-                    .on_hover_text("Toggle Parallax Occlusion Mapping (height depth)")
-                    .clicked()
-                {
-                    app.viewport.parallax_enabled = !app.viewport.parallax_enabled;
-                    app.dirty_3d_tex = true;
-                    app.mark_project_dirty();
-                }
-                if app.viewport.parallax_enabled {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut app.viewport.parallax_scale, 0.0..=0.15)
-                                .step_by(0.005)
-                                .show_value(false),
-                        )
-                        .on_hover_text("Parallax height depth scale")
-                        .changed()
-                    {
-                        app.dirty_3d_tex = true;
-                        app.mark_project_dirty();
-                    }
-                }
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.viewport.tiling, 1.0..=4.0)
-                            .step_by(1.0)
-                            .text("UV Tile"),
-                    )
-                    .changed()
-                {
-                    app.dirty_3d_tex = true;
-                    app.mark_project_dirty();
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("Exp").small().color(pal.text_muted));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.viewport_options.exposure, 0.2..=4.0)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    app.dirty_3d_tex = true;
-                }
-                ui.label(egui::RichText::new("Amb").small().color(pal.text_muted));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.viewport_options.ambient_strength, 0.0..=1.5)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    app.dirty_3d_tex = true;
-                }
-                ui.label(egui::RichText::new("Env").small().color(pal.text_muted));
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut app.viewport_options.env_rotation,
-                            -std::f32::consts::PI..=std::f32::consts::PI,
-                        )
-                        .show_value(false),
-                    )
-                    .changed()
-                {
-                    app.dirty_3d_tex = true;
-                }
-                if app.viewport.auto_rotate {
-                    ui.label(egui::RichText::new("SpinSpd").small().color(pal.text_muted));
-                    ui.add(
-                        egui::Slider::new(&mut app.viewport_options.auto_rotate_speed, -3.0..=3.0)
-                            .show_value(false),
-                    );
-                }
                 if !app.last_mesh_warnings.is_empty() {
                     ui.label(
                         egui::RichText::new(format!("UV! ({})", app.last_mesh_warnings.len()))
@@ -7477,84 +7641,14 @@ impl PbrBuddyApp {
             };
             if narrow_3d {
                 egui::ScrollArea::horizontal()
-                    .id_salt("pane_3d_row2_scroll")
+                    .id_salt("pane_3d_row1_scroll")
                     .min_scrolled_width(0.0)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| render_3d_row2(ui, self));
+                        ui.horizontal(|ui| render_3d_header(ui, self));
                     });
             } else {
-                ui.horizontal_wrapped(|ui| render_3d_row2(ui, self));
-            }
-
-            // Camera FOV + Light Azimuth / Elevation sub-bar
-            let render_3d_row3 = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
-                if app.viewport.camera.projection == ProjectionMode::Perspective {
-                    ui.label(egui::RichText::new("FOV").small().color(pal.text_muted));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut app.viewport.camera.fov_deg, 20.0..=110.0)
-                                .show_value(true)
-                                .suffix("°"),
-                        )
-                        .changed()
-                    {
-                        app.dirty_3d_tex = true;
-                    }
-                } else {
-                    ui.label(egui::RichText::new("Ortho").small().color(pal.text_muted));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut app.viewport.camera.ortho_scale, 0.25..=10.0)
-                                .show_value(true),
-                        )
-                        .changed()
-                    {
-                        app.dirty_3d_tex = true;
-                    }
-                }
-
-                ui.label(egui::RichText::new("Azim").small().color(pal.text_muted));
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut app.viewport.light_azimuth,
-                            -std::f32::consts::PI..=std::f32::consts::PI,
-                        )
-                        .show_value(false),
-                    )
-                    .changed()
-                {
-                    if app.viewport.light_preset != LightPreset::Unlit {
-                        app.viewport.light_preset = LightPreset::Custom;
-                    }
-                    app.dirty_3d_tex = true;
-                }
-
-                ui.label(egui::RichText::new("Elev").small().color(pal.text_muted));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.viewport.light_elevation, -1.45..=1.45)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    if app.viewport.light_preset != LightPreset::Unlit {
-                        app.viewport.light_preset = LightPreset::Custom;
-                    }
-                    app.dirty_3d_tex = true;
-                }
-            };
-            if narrow_3d {
-                egui::ScrollArea::horizontal()
-                    .id_salt("pane_3d_row3_scroll")
-                    .min_scrolled_width(0.0)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| render_3d_row3(ui, self));
-                    });
-            } else {
-                ui.horizontal_wrapped(|ui| render_3d_row3(ui, self));
+                ui.horizontal_wrapped(|ui| render_3d_header(ui, self));
             }
 
             // 3D Viewport Well (strictly bounded to pane_rect)
@@ -7691,8 +7785,35 @@ impl PbrBuddyApp {
                 self.finish_3d_paint_stroke();
             }
 
-            if resp.dragged() {
-                let delta = resp.drag_delta();
+            let is_orbit_or_cam_drag = resp.dragged()
+                && ((rmb_down && shift)
+                    || (mmb_down && shift)
+                    || !self.paint_3d_enabled
+                    || alt
+                    || mmb_down
+                    || rmb_down);
+            if is_orbit_or_cam_drag {
+                if !self.orbit_cursor_locked {
+                    self.orbit_cursor_locked = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                        egui::CursorGrab::Locked,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+                }
+                let raw_motion: Vec2 = ctx.input(|i| {
+                    let mut sum = Vec2::ZERO;
+                    for ev in &i.events {
+                        if let egui::Event::MouseMoved(d) = ev {
+                            sum += *d;
+                        }
+                    }
+                    sum
+                });
+                let delta = if raw_motion != Vec2::ZERO {
+                    raw_motion
+                } else {
+                    resp.drag_delta()
+                };
                 if rmb_down && shift {
                     self.viewport.rotate_light(delta.x * 0.012, -delta.y * 0.012);
                     self.dirty_3d_tex = true;
@@ -7703,6 +7824,10 @@ impl PbrBuddyApp {
                     self.viewport.camera.orbit_drag(delta.x, delta.y);
                     self.dirty_3d_tex = true;
                 }
+            } else if self.orbit_cursor_locked {
+                self.orbit_cursor_locked = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             }
 
             if resp.hovered() && scroll_y.abs() > 0.01 {
@@ -7783,76 +7908,96 @@ impl PbrBuddyApp {
             // Header row
             let render_2d_header = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
                 ui.label(
-                    egui::RichText::new("2D UV / Texture")
+                    egui::RichText::new("2D UV")
                         .strong()
                         .color(pal.accent),
                 );
-                if vgui_button(ui, "Grid", app.show_grid_2d, pal).clicked() {
-                    app.show_grid_2d = !app.show_grid_2d;
-                }
-                if vgui_button(ui, "UV Overlay", app.show_uv_2d, pal).clicked() {
-                    app.show_uv_2d = !app.show_uv_2d;
-                }
-                for (mode, lbl) in [(1u32, "1x1"), (2, "2x2"), (3, "3x3")] {
-                    if vgui_button(ui, lbl, app.viewport_options.tiling_preview_2d == mode, pal)
-                        .on_hover_text("Set 2D seamless tiling preview")
-                        .clicked()
-                    {
-                        app.viewport_options.tiling_preview_2d = mode;
+                ui.menu_button("View ▾", |ui| {
+                    ui.checkbox(&mut app.show_grid_2d, "Pixel Grid");
+                    ui.checkbox(&mut app.show_uv_2d, "UV Wireframe Overlay");
+                    if ui.checkbox(&mut app.watch_base_image_enabled, "Watch Base Image").changed() {
+                        app.last_watched_meta = app
+                            .watched_base_image
+                            .as_deref()
+                            .and_then(Self::read_file_meta);
+                        app.mark_project_dirty();
+                        app.status_hint = if app.watch_base_image_enabled {
+                            "Watch Base Image enabled.".to_string()
+                        } else {
+                            "Watch Base Image disabled.".to_string()
+                        };
                     }
-                }
-                if vgui_button(ui, "Offset W/2", false, pal)
-                    .on_hover_text("Shift canvas by (W/2, H/2) to edit wrap seams")
-                    .clicked()
-                {
-                    let _ = app.apply_offset_half_canvas(false);
-                }
-                if vgui_button(ui, "Un-Offset", false, pal)
-                    .on_hover_text("Shift canvas back by (-W/2, -H/2)")
-                    .clicked()
-                {
-                    let _ = app.apply_offset_half_canvas(true);
-                }
-                if vgui_button(ui, "Watch Base", app.watch_base_image_enabled, pal)
-                    .on_hover_text("Automatically reload watched base image when modified on disk")
-                    .clicked()
-                {
-                    app.watch_base_image_enabled = !app.watch_base_image_enabled;
-                    app.last_watched_meta = app
-                        .watched_base_image
-                        .as_deref()
-                        .and_then(Self::read_file_meta);
-                    app.mark_project_dirty();
-                    app.status_hint = if app.watch_base_image_enabled {
-                        "Watch Base Image enabled.".to_string()
-                    } else {
-                        "Watch Base Image disabled.".to_string()
-                    };
-                }
-                if vgui_button(ui, "Flip H", false, pal)
-                    .on_hover_text("Flip selection (or active layer) horizontally")
-                    .clicked()
-                {
-                    let _ = app.flip_selection_or_layer_horizontal();
-                }
-                if vgui_button(ui, "Flip V", false, pal)
-                    .on_hover_text("Flip selection (or active layer) vertically")
-                    .clicked()
-                {
-                    let _ = app.flip_selection_or_layer_vertical();
-                }
-                if vgui_button(ui, "Rot 90 CW", false, pal)
-                    .on_hover_text("Rotate selection (or active layer) 90° clockwise")
-                    .clicked()
-                {
-                    let _ = app.rotate_selection_or_layer_90(true);
-                }
-                if vgui_button(ui, "Rot 90 CCW", false, pal)
-                    .on_hover_text("Rotate selection (or active layer) 90° counter-clockwise")
-                    .clicked()
-                {
-                    let _ = app.rotate_selection_or_layer_90(false);
-                }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Tiling Preview").small().color(pal.text_muted));
+                    ui.horizontal(|ui| {
+                        for (mode, lbl) in [(1u32, "1x1"), (2, "2x2"), (3, "3x3")] {
+                            if vgui_button(
+                                ui,
+                                lbl,
+                                app.viewport_options.tiling_preview_2d == mode,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                app.viewport_options.tiling_preview_2d = mode;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Fit Canvas (F)").clicked() {
+                        app.zoom_2d = 1.0;
+                        app.pan_2d = [0.0, 0.0];
+                        ui.close_menu();
+                    }
+                    if ui.button("Zoom 1:1 Native").clicked() {
+                        let pane_w = (pane_rect.width() - 24.0).max(16.0);
+                        let pane_h = (pane_rect.height() - 72.0).max(16.0);
+                        let tw = app.layers.width.max(1) as f32;
+                        let th = app.layers.height.max(1) as f32;
+                        let fit_s = (pane_w / tw).min(pane_h / th).max(0.1);
+                        app.zoom_2d = (1.0 / fit_s).clamp(0.25, 12.0);
+                        app.pan_2d = [0.0, 0.0];
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Load Base Texture...").clicked() {
+                        app.action_import_base_texture(false, Some(ctx));
+                        ui.close_menu();
+                    }
+                    if ui.button("Reset Sample Project").clicked() {
+                        app.request_new_project_with_guard();
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Transform ▾", |ui| {
+                    if ui.button("Offset Half-Canvas (W/2, H/2)").clicked() {
+                        let _ = app.apply_offset_half_canvas(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Un-Offset (-W/2, -H/2)").clicked() {
+                        let _ = app.apply_offset_half_canvas(true);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Flip Horizontal").clicked() {
+                        let _ = app.flip_selection_or_layer_horizontal();
+                        ui.close_menu();
+                    }
+                    if ui.button("Flip Vertical").clicked() {
+                        let _ = app.flip_selection_or_layer_vertical();
+                        ui.close_menu();
+                    }
+                    if ui.button("Rotate 90° CW").clicked() {
+                        let _ = app.rotate_selection_or_layer_90(true);
+                        ui.close_menu();
+                    }
+                    if ui.button("Rotate 90° CCW").clicked() {
+                        let _ = app.rotate_selection_or_layer_90(false);
+                        ui.close_menu();
+                    }
+                });
+
                 if app.selection_2d.is_some()
                     && vgui_button(ui, "Clear Sel", false, pal)
                         .on_hover_text("Clear 2D marquee selection (Ctrl+D / Esc)")
@@ -7885,7 +8030,7 @@ impl PbrBuddyApp {
                     .unwrap_or("Off");
                 egui::ComboBox::from_id_salt("compare_2d_combo")
                     .selected_text(format!("Cmp:{cmp_lbl}"))
-                    .width(92.0)
+                    .width(86.0)
                     .show_ui(ui, |ui| {
                         if ui
                             .selectable_label(app.viewport_options.compare_channel.is_none(), "Off")
@@ -7926,30 +8071,12 @@ impl PbrBuddyApp {
                     app.zoom_2d = 1.0;
                     app.pan_2d = [0.0, 0.0];
                 }
-                if vgui_button(ui, "1:1", false, pal)
-                    .on_hover_text("Reset zoom to 1:1 native texel scale")
-                    .clicked()
-                {
-                    let pane_w = (pane_rect.width() - 24.0).max(16.0);
-                    let pane_h = (pane_rect.height() - 72.0).max(16.0);
-                    let tw = app.layers.width.max(1) as f32;
-                    let th = app.layers.height.max(1) as f32;
-                    let fit_s = (pane_w / tw).min(pane_h / th).max(0.1);
-                    app.zoom_2d = (1.0 / fit_s).clamp(0.25, 12.0);
-                    app.pan_2d = [0.0, 0.0];
-                }
                 ui.label(
                     egui::RichText::new(format!("{:.0}%", app.zoom_2d * 100.0))
                         .monospace()
                         .small()
                         .color(pal.text_muted),
                 );
-                if vgui_button(ui, "Load Texture...", false, pal).clicked() {
-                    app.action_import_base_texture(false, Some(ctx));
-                }
-                if vgui_button(ui, "Reset Sample", false, pal).clicked() {
-                    app.request_new_project_with_guard();
-                }
             };
             if narrow_2d {
                 egui::ScrollArea::horizontal()

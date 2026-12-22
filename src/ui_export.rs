@@ -1177,18 +1177,24 @@ pub fn render_export_tab_ex(
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Format:");
-            for (fmt, lbl) in [
-                (ImageExportFormat::Png, "PNG"),
-                (ImageExportFormat::Jpg, "JPG"),
-                (ImageExportFormat::Bmp, "BMP"),
-            ] {
-                if vgui_button(ui, lbl, *export_format == fmt, pal).clicked() {
-                    *export_format = fmt;
-                }
-            }
-        });
+            let fmt_lbl = match *export_format {
+                ImageExportFormat::Png => "PNG",
+                ImageExportFormat::Jpg => "JPG",
+                ImageExportFormat::Bmp => "BMP",
+            };
+            egui::ComboBox::from_id_salt("export_format_combo")
+                .selected_text(fmt_lbl)
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    for (fmt, lbl) in [
+                        (ImageExportFormat::Png, "PNG"),
+                        (ImageExportFormat::Jpg, "JPG"),
+                        (ImageExportFormat::Bmp, "BMP"),
+                    ] {
+                        ui.selectable_value(export_format, fmt, lbl);
+                    }
+                });
 
-        ui.horizontal_wrapped(|ui| {
             ui.label("Preset:");
             egui::ComboBox::from_id_salt("export_preset_combo")
                 .selected_text(export_preset_label(options.preset))
@@ -1227,25 +1233,31 @@ pub fn render_export_tab_ex(
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Resolution:");
-            let is_source = options.resolution.is_none();
-            if vgui_button(
-                ui,
-                &format!("Source ({}x{})", maps.width, maps.height),
-                is_source,
-                pal,
-            )
-            .clicked()
-            {
-                options.resolution = None;
-                outcome.options_changed = true;
-            }
-            for sz in [128u32, 256, 512, 1024, 2048, 4096] {
-                let active = options.resolution == Some((sz, sz));
-                if vgui_button(ui, &format!("{sz}"), active, pal).clicked() {
-                    options.resolution = Some((sz, sz));
-                    outcome.options_changed = true;
-                }
-            }
+            let res_lbl = match options.resolution {
+                None => format!("Source ({}x{})", maps.width, maps.height),
+                Some((rw, rh)) => format!("{rw}x{rh}"),
+            };
+            egui::ComboBox::from_id_salt("export_resolution_combo")
+                .selected_text(res_lbl)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            options.resolution.is_none(),
+                            format!("Source ({}x{})", maps.width, maps.height),
+                        )
+                        .clicked()
+                    {
+                        options.resolution = None;
+                        outcome.options_changed = true;
+                    }
+                    for sz in [128u32, 256, 512, 1024, 2048, 4096] {
+                        let active = options.resolution == Some((sz, sz));
+                        if ui.selectable_label(active, format!("{sz}x{sz}")).clicked() {
+                            options.resolution = Some((sz, sz));
+                            outcome.options_changed = true;
+                        }
+                    }
+                });
         });
 
         if let Some((mut rw, mut rh)) = options.resolution {
@@ -1686,31 +1698,23 @@ pub fn render_export_tab_ex(
         let busy = runner.is_busy();
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (label, kind, highlight) in [
-                    ("Export Texture Set", ExportTargetKind::TextureSet, false),
-                    ("Export Godot .tres", ExportTargetKind::GodotTres, false),
-                    ("Export Blender .py", ExportTargetKind::BlenderPy, false),
-                    ("Export .glb", ExportTargetKind::Glb, false),
-                    ("Export All Pack", ExportTargetKind::AllPack, true),
-                ] {
-                    if vgui_button(ui, label, highlight, pal).clicked() {
-                        let o = state.request_or_run_export(
-                            kind,
-                            runner,
-                            Some(ui.ctx()),
-                            asset_name,
-                            maps,
-                            params,
-                            meshes,
-                            *export_format,
-                            nearest_filter,
-                            godot_res_prefix,
-                            mask,
-                            options,
-                            project_snapshot,
-                        );
-                        merge_outcomes(&mut outcome, o);
-                    }
+                if vgui_button(ui, "Export All Pack", true, pal).clicked() {
+                    let o = state.request_or_run_export(
+                        ExportTargetKind::AllPack,
+                        runner,
+                        Some(ui.ctx()),
+                        asset_name,
+                        maps,
+                        params,
+                        meshes,
+                        *export_format,
+                        nearest_filter,
+                        godot_res_prefix,
+                        mask,
+                        options,
+                        project_snapshot,
+                    );
+                    merge_outcomes(&mut outcome, o);
                 }
 
                 if vgui_button(ui, "Quick Re-Export (Ctrl+Shift+E)", false, pal)
@@ -1720,20 +1724,50 @@ pub fn render_export_tab_ex(
                     outcome.quick_re_export_requested = true;
                 }
 
-                if vgui_button(ui, "Export .glb As...", false, pal).clicked() {
-                    let safe = sanitize_asset_name(asset_name);
-                    let req = DialogRequest {
-                        purpose: DialogPurpose::ExportGlbSaveAs,
-                        title: "Export GLB As".to_string(),
-                        default_dir: state.export_dir_path(),
-                        default_name: Some(format!("{safe}.glb")),
-                        filters: vec![("glTF Binary".to_string(), vec!["glb".to_string()])],
-                        pick_folder: false,
-                        save_dialog: true,
-                    };
-                    outcome.dialog_request = Some(req.clone());
-                    runner.spawn(req, Some(ui.ctx()));
-                }
+                ui.menu_button("Export Target ▾", |ui| {
+                    for (label, kind) in [
+                        ("Export Texture Set", ExportTargetKind::TextureSet),
+                        ("Export Godot .tres", ExportTargetKind::GodotTres),
+                        ("Export Blender .py", ExportTargetKind::BlenderPy),
+                        ("Export .glb", ExportTargetKind::Glb),
+                    ] {
+                        if ui.button(label).clicked() {
+                            let o = state.request_or_run_export(
+                                kind,
+                                runner,
+                                Some(ui.ctx()),
+                                asset_name,
+                                maps,
+                                params,
+                                meshes,
+                                *export_format,
+                                nearest_filter,
+                                godot_res_prefix,
+                                mask,
+                                options,
+                                project_snapshot,
+                            );
+                            merge_outcomes(&mut outcome, o);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Export .glb As...").clicked() {
+                        let safe = sanitize_asset_name(asset_name);
+                        let req = DialogRequest {
+                            purpose: DialogPurpose::ExportGlbSaveAs,
+                            title: "Export GLB As".to_string(),
+                            default_dir: state.export_dir_path(),
+                            default_name: Some(format!("{safe}.glb")),
+                            filters: vec![("glTF Binary".to_string(), vec!["glb".to_string()])],
+                            pick_folder: false,
+                            save_dialog: true,
+                        };
+                        outcome.dialog_request = Some(req.clone());
+                        runner.spawn(req, Some(ui.ctx()));
+                        ui.close_menu();
+                    }
+                });
             });
         });
 
