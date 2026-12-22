@@ -60,6 +60,8 @@ pub fn action_label(action: ControlAction) -> &'static str {
         ControlAction::SwapColors => "Swap FG/BG",
         ControlAction::Undo => "Undo",
         ControlAction::Redo => "Redo",
+        ControlAction::SaveProject => "Save .pbrb",
+        ControlAction::SaveProjectAs => "Save .pbrb As...",
         ControlAction::QuickReExport => "Quick Re-Export",
         ControlAction::CopySelection => "Copy Selection",
         ControlAction::PasteSelection => "Paste Selection",

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::types::{
-    BaseChannelOverrides, BlendMode, ChannelMask, Layer, LayerKind, LayerStack, PaintMaterial,
-    RetroFilterSettings,
+    BaseChannelOverrides, BlendMode, ChannelMask, ExtendedFilterOptions, Layer, LayerKind,
+    LayerStack, PaintMaterial, RetroFilterSettings,
 };
 
 pub const DEFAULT_TILE_SIZE: u32 = 64;
@@ -30,23 +30,43 @@ pub fn notify_layer_buffer_mutated(rgba_ptr: usize, mask_ptr: Option<usize>) {
 }
 
 #[inline]
+pub fn notify_base_overrides_mutated(ov: &BaseChannelOverrides) {
+    for buf in [&ov.height, &ov.normal, &ov.orm, &ov.emission] {
+        if let Some(v) = buf {
+            let ptr = v.as_ptr() as usize;
+            if ptr != 0 {
+                BUFFER_EPOCHS[bucket_for_ptr(ptr)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[inline]
 pub fn notify_layer_mutated(layer: &Layer) {
     notify_layer_buffer_mutated(
         layer.rgba.as_ptr() as usize,
         layer.mask.as_ref().map(|m| m.as_ptr() as usize),
     );
+    if let Some(ov) = &layer.base_overrides {
+        notify_base_overrides_mutated(ov);
+    }
+}
+
+#[inline]
+pub fn read_ptr_epoch(ptr: usize) -> u64 {
+    if ptr != 0 {
+        BUFFER_EPOCHS[bucket_for_ptr(ptr)].load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
 #[inline]
 pub fn read_buffer_epochs(rgba_ptr: usize, mask_ptr: Option<usize>) -> (u64, u64) {
-    let re = if rgba_ptr != 0 {
-        BUFFER_EPOCHS[bucket_for_ptr(rgba_ptr)].load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let re = read_ptr_epoch(rgba_ptr);
     let me = match mask_ptr {
-        Some(mp) if mp != 0 => BUFFER_EPOCHS[bucket_for_ptr(mp)].load(Ordering::Relaxed),
-        _ => 0,
+        Some(mp) => read_ptr_epoch(mp),
+        None => 0,
     };
     (re, me)
 }
@@ -104,26 +124,31 @@ struct LayerMetaSig {
     name: String,
     kind: LayerKind,
     visible: bool,
+    locked: bool,
     opacity: f32,
     blend_mode: BlendMode,
     channels: ChannelMask,
     material: PaintMaterial,
     filter: Option<RetroFilterSettings>,
-    overrides_ptrs: Option<[(usize, usize); 4]>,
+    extended_filters: Option<ExtendedFilterOptions>,
+    overrides_ptrs: Option<[(usize, usize, u64); 4]>,
 }
 
-fn override_ptrs(ov: &Option<BaseChannelOverrides>) -> Option<[(usize, usize); 4]> {
+fn override_ptrs(ov: &Option<BaseChannelOverrides>) -> Option<[(usize, usize, u64); 4]> {
     ov.as_ref().map(|o| {
-        let pair = |v: &Option<Vec<u8>>| -> (usize, usize) {
+        let entry = |v: &Option<Vec<u8>>| -> (usize, usize, u64) {
             v.as_ref()
-                .map(|b| (b.as_ptr() as usize, b.len()))
-                .unwrap_or((0, 0))
+                .map(|b| {
+                    let ptr = b.as_ptr() as usize;
+                    (ptr, b.len(), read_ptr_epoch(ptr))
+                })
+                .unwrap_or((0, 0, 0))
         };
         [
-            pair(&o.height),
-            pair(&o.normal),
-            pair(&o.orm),
-            pair(&o.emission),
+            entry(&o.height),
+            entry(&o.normal),
+            entry(&o.orm),
+            entry(&o.emission),
         ]
     })
 }
@@ -133,11 +158,13 @@ fn layer_meta_sig(layer: &Layer) -> LayerMetaSig {
         name: layer.name.clone(),
         kind: layer.kind,
         visible: layer.visible,
+        locked: layer.locked,
         opacity: layer.opacity,
         blend_mode: layer.blend_mode,
         channels: layer.channels,
         material: layer.material.clone(),
         filter: layer.filter.clone(),
+        extended_filters: layer.extended_filters.clone(),
         overrides_ptrs: override_ptrs(&layer.base_overrides),
     }
 }

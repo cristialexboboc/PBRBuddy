@@ -16,6 +16,7 @@ flate2 = "1.0"
 gltf = { version = "1.4", features = ["utils", "names"] }
 tobj = "4.0"
 rfd = "0.15"
+tract-onnx = { version = "0.23", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -28,6 +29,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+prost = "0.14"
 tempfile = "3"
 
 [profile.release]

@@ -151,9 +151,11 @@ fn mid_stack_filter_preserves_dimensions_and_stack_resize_converts_cleanly() {
         palette: PalettePreset::GameBoy,
         dither_mode: DitherMode::Bayer4x4,
         dither_strength: 0.75,
+        dither_channels: ChannelMask::all(),
         seamless_wrap: true,
         uv_dilation_enabled: false,
         uv_dilation_px: 2,
+        ..RetroFilterSettings::default()
     };
     stack.add_filter_layer("Retro", filter, ChannelMask::all());
     let paint_idx = stack.add_paint_layer("Decal", ChannelMask::all());

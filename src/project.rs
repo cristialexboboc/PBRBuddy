@@ -125,6 +125,9 @@ impl PbrProject {
             if let Some(ref mut flt) = layer.filter {
                 flt.sanitize_finite();
             }
+            if let Some(ref mut ext) = layer.extended_filters {
+                ext.sanitize_finite();
+            }
         }
         self.palette_library.sanitize();
         self.pbr_options.sanitize_finite();
@@ -244,6 +247,8 @@ mod tests {
                 orm: None,
                 emission: None,
             }),
+            locked: false,
+            extended_filters: None,
         };
 
         let mut project = PbrProject::new(

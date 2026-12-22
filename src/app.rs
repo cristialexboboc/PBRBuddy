@@ -1560,28 +1560,7 @@ impl PbrBuddyApp {
     }
 
     fn preserve_non_diffuse_under_global_filters(&self) -> bool {
-        self.layers.layers.iter().any(|l| {
-            if !l.visible {
-                return false;
-            }
-            if l.base_overrides.is_some() {
-                return true;
-            }
-            let has_non_diffuse = l.channels.height
-                || l.channels.normal
-                || l.channels.roughness
-                || l.channels.metallic
-                || l.channels.ao
-                || l.channels.emission;
-            if !has_non_diffuse {
-                return false;
-            }
-            match l.kind {
-                LayerKind::Paint => l.rgba.chunks_exact(4).any(|px| px[3] > 0),
-                LayerKind::Fill => l.opacity > 0.0 && l.material.color[3] > 0,
-                LayerKind::Base | LayerKind::Filter => false,
-            }
-        })
+        self.layers.should_preserve_non_diffuse_under_global_filters()
     }
 
     fn apply_global_filters_to_maps(&self, maps: &mut PbrMaps) {
@@ -1606,6 +1585,66 @@ impl PbrBuddyApp {
             flt.seamless_wrap = self.seamless_paint;
             if let Some(colors) = self.resolve_dither_palette_colors() {
                 flt.palette = PalettePreset::Custom(colors);
+            }
+            if flt.dither_enabled && flt.dither_channels != ChannelMask::all() {
+                let has_pre_or_post_diff_filters =
+                    ext_active || flt.pixelizer_enabled || flt.uv_dilation_enabled;
+                let base_diff = if flt.pixelizer_enabled || flt.uv_dilation_enabled {
+                    let mut base_flt = flt.clone();
+                    base_flt.dither_enabled = false;
+                    let (d, fw, fh) = apply_retro_filters(&diff, maps.width, maps.height, &base_flt);
+                    if fw == maps.width && fh == maps.height && d.len() == maps.diffuse.len() {
+                        d
+                    } else {
+                        diff.clone()
+                    }
+                } else {
+                    diff.clone()
+                };
+                let dithered_diff = if flt.dither_channels.any_enabled() {
+                    let (d, fw, fh) = apply_retro_filters(&diff, maps.width, maps.height, &flt);
+                    if fw == maps.width && fh == maps.height && d.len() == maps.diffuse.len() {
+                        d
+                    } else {
+                        base_diff.clone()
+                    }
+                } else {
+                    base_diff.clone()
+                };
+                if self.preserve_non_diffuse_under_global_filters() {
+                    maps.diffuse = if flt.dither_channels.diffuse {
+                        dithered_diff
+                    } else {
+                        base_diff
+                    };
+                    apply_channel_mask_neutral(maps, &self.material_channels);
+                } else {
+                    if has_pre_or_post_diff_filters {
+                        derive_pbr_maps_with_rules_into(
+                            &base_diff,
+                            maps.width,
+                            maps.height,
+                            &self.channel_params,
+                            &self.pbr_options,
+                            &self.material_channels,
+                            &self.color_mask_rules,
+                            maps,
+                        );
+                    }
+                    if flt.dither_channels.any_enabled() {
+                        let dithered_maps = crate::pbr::derive_pbr_maps_with_rules(
+                            &dithered_diff,
+                            maps.width,
+                            maps.height,
+                            &self.channel_params,
+                            &self.pbr_options,
+                            &self.material_channels,
+                            &self.color_mask_rules,
+                        );
+                        maps.copy_selected_channels_from(&dithered_maps, &flt.dither_channels);
+                    }
+                }
+                return;
             }
             let (filtered_diff, fw, fh) =
                 apply_retro_filters(&diff, maps.width, maps.height, &flt);
@@ -1666,6 +1705,8 @@ impl PbrBuddyApp {
                 filter: l.filter.clone(),
                 mask: None,
                 base_overrides: None,
+                locked: l.locked,
+                extended_filters: l.extended_filters.clone(),
             });
         }
         let proxy_stack = LayerStack {
@@ -3888,6 +3929,8 @@ impl PbrBuddyApp {
                 match action {
                     ControlAction::Undo => self.undo(),
                     ControlAction::Redo => self.redo(),
+                    ControlAction::SaveProject => self.action_save_project(false, Some(ctx)),
+                    ControlAction::SaveProjectAs => self.action_save_project(true, Some(ctx)),
                     ControlAction::QuickReExport => self.quick_re_export_with_ctx(Some(ctx)),
                     ControlAction::CopySelection => {
                         self.copy_selection_2d();
@@ -4564,11 +4607,23 @@ impl PbrBuddyApp {
                                 }
                             }
                         });
-                        if ui.button("Save .pbrb").clicked() {
+                        if menu_button_with_shortcut(
+                            ui,
+                            "Save .pbrb",
+                            format_binding(self.controls.binding_for(ControlAction::SaveProject)),
+                        )
+                        .clicked()
+                        {
                             self.action_save_project(false, Some(ctx));
                             ui.close_menu();
                         }
-                        if ui.button("Save .pbrb As...").clicked() {
+                        if menu_button_with_shortcut(
+                            ui,
+                            "Save .pbrb As...",
+                            format_binding(self.controls.binding_for(ControlAction::SaveProjectAs)),
+                        )
+                        .clicked()
+                        {
                             self.action_save_project(true, Some(ctx));
                             ui.close_menu();
                         }
@@ -4582,7 +4637,15 @@ impl PbrBuddyApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Quick Re-Export (Ctrl+Shift+E)").clicked() {
+                        if menu_button_with_shortcut(
+                            ui,
+                            "Quick Re-Export",
+                            format_binding(
+                                self.controls.binding_for(ControlAction::QuickReExport),
+                            ),
+                        )
+                        .clicked()
+                        {
                             self.quick_re_export_with_ctx(Some(ctx));
                             ui.close_menu();
                         }
@@ -4594,14 +4657,24 @@ impl PbrBuddyApp {
 
                     ui.menu_button("Edit", |ui| {
                         if ui
-                            .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                            .add_enabled(
+                                self.history.can_undo(),
+                                egui::Button::new("Undo").shortcut_text(format_binding(
+                                    self.controls.binding_for(ControlAction::Undo),
+                                )),
+                            )
                             .clicked()
                         {
                             self.undo();
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                            .add_enabled(
+                                self.history.can_redo(),
+                                egui::Button::new("Redo").shortcut_text(format_binding(
+                                    self.controls.binding_for(ControlAction::Redo),
+                                )),
+                            )
                             .clicked()
                         {
                             self.redo();
@@ -4658,26 +4731,48 @@ impl PbrBuddyApp {
                             self.persist_preferences_if_configured();
                             ui.close_menu();
                         }
-                        if ui.button("Frame 3D Mesh").clicked() {
+                        if menu_button_with_shortcut(
+                            ui,
+                            "Frame 3D Mesh",
+                            format_binding(
+                                self.controls.binding_for(ControlAction::FocusViewport),
+                            ),
+                        )
+                        .clicked()
+                        {
                             if let Some((min_v, max_v)) = compute_scene_bounds(&self.meshes) {
                                 self.viewport.camera.frame_bounds(min_v, max_v);
                                 self.dirty_3d_tex = true;
                             }
                             ui.close_menu();
                         }
-                        if ui.button("Reset 3D Camera").clicked() {
+                        if menu_button_with_shortcut(
+                            ui,
+                            "Reset 3D Camera",
+                            format_binding(
+                                self.controls.binding_for(ControlAction::ResetCamera),
+                            ),
+                        )
+                        .clicked()
+                        {
                             self.viewport.camera.reset();
                             self.dirty_3d_tex = true;
                             ui.close_menu();
                         }
                         if ui
-                            .selectable_label(self.is_fullscreen, "Fullscreen (F11)")
+                            .add(
+                                egui::Button::new("Fullscreen")
+                                    .selected(self.is_fullscreen)
+                                    .shortcut_text(format_binding(
+                                        self.controls.binding_for(ControlAction::ToggleFullscreen),
+                                    )),
+                            )
                             .clicked()
                         {
                             self.toggle_fullscreen(ctx);
                             ui.close_menu();
                         }
-                        if ui.button("Overview & Workflow").clicked() {
+                        if menu_button_with_shortcut(ui, "Overview & Workflow", "F1").clicked() {
                             self.show_overview_modal = true;
                             ui.close_menu();
                         }
@@ -4750,7 +4845,7 @@ impl PbrBuddyApp {
 
                     ui.menu_button("Help", |ui| {
                         use crate::ui_help::HelpTopic;
-                        if ui.button("Quick Start Guide (F1)").clicked() {
+                        if menu_button_with_shortcut(ui, "Quick Start Guide", "F1").clicked() {
                             self.open_help_topic(HelpTopic::QuickStart);
                             ui.close_menu();
                         }
@@ -6176,6 +6271,8 @@ impl PbrBuddyApp {
                     flt_changed |= ui
                         .checkbox(&mut flt.dither_enabled, "Enable Indexed Dither")
                         .changed();
+                    flt_changed |=
+                        render_dither_channel_checkboxes(ui, &mut flt.dither_channels, pal);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Palette:");
                         let pal_name = match &flt.palette {
@@ -6372,6 +6469,11 @@ impl PbrBuddyApp {
             changed |= ui
                 .checkbox(&mut self.retro_filters.dither_enabled, "Enable Indexed Dither")
                 .changed();
+            changed |= render_dither_channel_checkboxes(
+                ui,
+                &mut self.retro_filters.dither_channels,
+                pal,
+            );
 
             if ui
                 .checkbox(
@@ -10810,6 +10912,37 @@ fn egui_key_from_code(code: KeyCode) -> Option<Key> {
     })
 }
 
+fn menu_button_with_shortcut(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add(egui::Button::new(label).shortcut_text(shortcut))
+}
+
+fn render_dither_channel_checkboxes(
+    ui: &mut egui::Ui,
+    mask: &mut ChannelMask,
+    pal: &ThemePalette,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        egui::RichText::new("Dither Channels:")
+            .small()
+            .color(pal.text_muted),
+    );
+    ui.horizontal_wrapped(|ui| {
+        changed |= ui.checkbox(&mut mask.diffuse, "Diffuse").changed();
+        changed |= ui.checkbox(&mut mask.height, "Height").changed();
+        changed |= ui.checkbox(&mut mask.normal, "Normal").changed();
+        changed |= ui.checkbox(&mut mask.roughness, "Roughness").changed();
+        changed |= ui.checkbox(&mut mask.metallic, "Metallic").changed();
+        changed |= ui.checkbox(&mut mask.ao, "AO").changed();
+        changed |= ui.checkbox(&mut mask.emission, "Emission").changed();
+    });
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11782,5 +11915,86 @@ mod tests {
             serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.tools_panel_dock, PanelDockMode::DockLeft);
         assert_eq!(legacy.inspector_panel_dock, PanelDockMode::DockRight);
+    }
+
+    #[test]
+    fn dither_channels_mask_restricts_dither_to_checked_channels() {
+        let mut app = PbrBuddyApp::new_for_test();
+        app.retro_filters.dither_enabled = false;
+        app.mark_maps_dirty();
+        app.recompute_maps_if_needed();
+        let base_maps = app.cached_maps.clone();
+
+        app.retro_filters.dither_enabled = true;
+        app.retro_filters.palette = PalettePreset::GameBoy;
+        app.retro_filters.dither_mode = DitherMode::Bayer4x4;
+        app.retro_filters.dither_channels = ChannelMask::diffuse_only();
+        app.mark_maps_dirty();
+        app.recompute_maps_if_needed();
+
+        assert_ne!(
+            app.cached_maps.diffuse, base_maps.diffuse,
+            "Diffuse should be dithered when Diffuse is checked"
+        );
+        assert_eq!(
+            app.cached_maps.height_map, base_maps.height_map,
+            "Height should remain undithered when Height is unchecked"
+        );
+        assert_eq!(
+            app.cached_maps.normal, base_maps.normal,
+            "Normal should remain undithered when Normal is unchecked"
+        );
+        assert_eq!(
+            app.cached_maps.roughness, base_maps.roughness,
+            "Roughness should remain undithered when Roughness is unchecked"
+        );
+    }
+
+    #[test]
+    fn ctrl_s_and_ctrl_shift_s_shortcuts_save_and_save_as() {
+        let mut app = PbrBuddyApp::new_for_test();
+        app.dialog_runner = crate::ui_export::DialogRunner::new_dry_run();
+        let send_ctrl_s = |app: &mut PbrBuddyApp, shift: bool| {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                shift,
+                ..Default::default()
+            };
+            raw.focused = true;
+            raw.modifiers = modifiers;
+            raw.events.push(egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            ctx.begin_pass(raw);
+            app.handle_global_shortcuts(&ctx);
+            let _ = ctx.end_pass();
+        };
+
+        // Without an existing project_path, Ctrl+S prompts Save As.
+        send_ctrl_s(&mut app, false);
+        let reqs = app.dialog_runner.take_recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].purpose, DialogPurpose::SaveProjectAs);
+
+        // With an existing project_path, Ctrl+S saves directly without spawning a dialog,
+        // while Ctrl+Shift+S always opens Save As.
+        let tmp = tempfile::tempdir().unwrap();
+        let save_path = tmp.path().join("shortcut_test.pbrb");
+        app.project_path = Some(save_path.clone());
+
+        send_ctrl_s(&mut app, false);
+        assert!(app.dialog_runner.take_recorded_requests().is_empty());
+        assert!(save_path.is_file(), "Ctrl+S must save project to project_path");
+
+        send_ctrl_s(&mut app, true);
+        let reqs_as = app.dialog_runner.take_recorded_requests();
+        assert_eq!(reqs_as.len(), 1);
+        assert_eq!(reqs_as[0].purpose, DialogPurpose::SaveProjectAs);
     }
 }

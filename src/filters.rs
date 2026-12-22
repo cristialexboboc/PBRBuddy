@@ -1,5 +1,6 @@
 use crate::types::{
-    DitherMode, ExtendedFilterOptions, PalettePreset, ResizeFilter, RetroFilterSettings,
+    DitherMode, ExtendedFilterOptions, PalettePreset, PixelizerMode, PosterizeMode, ResizeFilter,
+    RetroFilterSettings,
 };
 
 const BAYER2: [[u8; 2]; 2] = [[0, 2], [3, 1]];
@@ -223,8 +224,14 @@ pub fn resize_rgba(
     out
 }
 
-/// Snap sampling grid to `pixel_size` virtual resolution blocks and fill with nearest block sample.
-pub fn apply_pixelizer(src: &[u8], width: u32, height: u32, pixel_size: u32) -> Vec<u8> {
+/// Snap sampling grid to `pixel_size` virtual resolution blocks using the specified sampling mode.
+pub fn apply_pixelizer_with_mode(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    pixel_size: u32,
+    mode: PixelizerMode,
+) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -237,16 +244,92 @@ pub fn apply_pixelizer(src: &[u8], width: u32, height: u32, pixel_size: u32) -> 
     }
 
     let mut out = vec![0u8; src_buf.len()];
-    for y in 0..height {
-        let sy = (y / block_y) * block_y;
-        for x in 0..width {
-            let sx = (x / block_x) * block_x;
-            let s_idx = ((sy as usize) * (width as usize) + (sx as usize)) * 4;
-            let d_idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            out[d_idx..d_idx + 4].copy_from_slice(&src_buf[s_idx..s_idx + 4]);
+    match mode {
+        PixelizerMode::TopLeft => {
+            for y in 0..height {
+                let sy = (y / block_y) * block_y;
+                for x in 0..width {
+                    let sx = (x / block_x) * block_x;
+                    let s_idx = ((sy as usize) * (width as usize) + (sx as usize)) * 4;
+                    let d_idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                    out[d_idx..d_idx + 4].copy_from_slice(&src_buf[s_idx..s_idx + 4]);
+                }
+            }
+        }
+        PixelizerMode::BlockAverage => {
+            let w_u = width as usize;
+            let mut by0 = 0u32;
+            while by0 < height {
+                let by1 = (by0 + block_y).min(height);
+                let mut bx0 = 0u32;
+                while bx0 < width {
+                    let bx1 = (bx0 + block_x).min(width);
+                    let mut sum = [0u64; 4];
+                    for y in by0..by1 {
+                        let row = (y as usize) * w_u;
+                        for x in bx0..bx1 {
+                            let idx = (row + x as usize) * 4;
+                            sum[0] += src_buf[idx] as u64;
+                            sum[1] += src_buf[idx + 1] as u64;
+                            sum[2] += src_buf[idx + 2] as u64;
+                            sum[3] += src_buf[idx + 3] as u64;
+                        }
+                    }
+                    let n = ((bx1 - bx0) as u64) * ((by1 - by0) as u64);
+                    let half = n / 2;
+                    let avg = [
+                        ((sum[0] + half) / n) as u8,
+                        ((sum[1] + half) / n) as u8,
+                        ((sum[2] + half) / n) as u8,
+                        ((sum[3] + half) / n) as u8,
+                    ];
+                    for y in by0..by1 {
+                        let row = (y as usize) * w_u;
+                        for x in bx0..bx1 {
+                            let idx = (row + x as usize) * 4;
+                            out[idx..idx + 4].copy_from_slice(&avg);
+                        }
+                    }
+                    bx0 = bx1;
+                }
+                by0 = by1;
+            }
         }
     }
     out
+}
+
+/// Snap sampling grid to `pixel_size` virtual resolution blocks and fill with nearest block sample.
+pub fn apply_pixelizer(src: &[u8], width: u32, height: u32, pixel_size: u32) -> Vec<u8> {
+    apply_pixelizer_with_mode(src, width, height, pixel_size, PixelizerMode::TopLeft)
+}
+
+/// Quantize RGB channels to `levels` uniform steps per channel (`< 2` is identity), preserving alpha.
+pub fn apply_posterize(src: &[u8], width: u32, height: u32, levels: u8) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut out = normalized_rgba_copy(src, width, height);
+    if levels < 2 {
+        return out;
+    }
+    let max_q = (levels - 1) as f32;
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let q = (v as f32 / 255.0 * max_q).round() / max_q;
+        *slot = (q * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    for px in out.chunks_exact_mut(4) {
+        px[0] = lut[px[0] as usize];
+        px[1] = lut[px[1] as usize];
+        px[2] = lut[px[2] as usize];
+    }
+    out
+}
+
+/// Posterize RGBA8 RGB channels according to `PosterizeMode` (`Off`, `Rgb555`, `Rgb444`, `Levels(n)`).
+pub fn apply_posterize_mode(src: &[u8], width: u32, height: u32, mode: PosterizeMode) -> Vec<u8> {
+    apply_posterize(src, width, height, mode.levels())
 }
 
 #[inline]
@@ -342,6 +425,20 @@ pub fn apply_palette_dither(
     mode: DitherMode,
     strength: f32,
 ) -> Vec<u8> {
+    apply_palette_dither_ex(src, width, height, palette, mode, strength, false)
+}
+
+/// Quantize and optionally dither an RGBA8 image into `palette`, preserving alpha, with optional
+/// horizontal seamless error-diffusion wrapping for `FloydSteinberg` and `Atkinson`.
+pub fn apply_palette_dither_ex(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    palette: &[[u8; 3]],
+    mode: DitherMode,
+    strength: f32,
+    seamless_wrap: bool,
+) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -368,53 +465,155 @@ pub fn apply_palette_dither(
                 work[i * 3 + 2] = out[i * 4 + 2] as f32;
             }
 
-            let diffuse = |work: &mut [f32],
-                           nx: isize,
-                           ny: isize,
-                           er: f32,
-                           eg: f32,
-                           eb: f32,
-                           weight: f32| {
-                if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
-                    return;
-                }
-                let k = (ny as usize * w + nx as usize) * 3;
-                work[k] += er * weight;
-                work[k + 1] += eg * weight;
-                work[k + 2] += eb * weight;
-            };
+            if seamless_wrap {
+                let diffuse_wrap = |work: &mut [f32],
+                                    nx: isize,
+                                    ny: isize,
+                                    er: f32,
+                                    eg: f32,
+                                    eb: f32,
+                                    weight: f32| {
+                    if ny < 0 || ny >= h as isize {
+                        return;
+                    }
+                    let wx = nx.rem_euclid(w as isize) as usize;
+                    let k = (ny as usize * w + wx) * 3;
+                    work[k] += er * weight;
+                    work[k + 1] += eg * weight;
+                    work[k + 2] += eb * weight;
+                };
 
-            for y in 0..h {
-                for x in 0..w {
-                    let j = (y * w + x) * 3;
-                    let old_r = work[j];
-                    let old_g = work[j + 1];
-                    let old_b = work[j + 2];
-                    let [nr, ng, nb] = cache.lookup(old_r, old_g, old_b, palette);
-                    let o_idx = (y * w + x) * 4;
-                    out[o_idx] = nr;
-                    out[o_idx + 1] = ng;
-                    out[o_idx + 2] = nb;
+                let warm_steps = 16usize;
+                let start_x = (w - (warm_steps % w)) % w;
+                let mut row_err = vec![[0.0f32; 3]; w];
 
-                    let er = (old_r - nr as f32) * str_clamped;
-                    let eg = (old_g - ng as f32) * str_clamped;
-                    let eb = (old_b - nb as f32) * str_clamped;
+                for y in 0..h {
+                    let mut c1 = [0.0f32; 3];
+                    let mut c2 = [0.0f32; 3];
+                    for k in 0..warm_steps {
+                        let sx = (start_x + k) % w;
+                        let j = (y * w + sx) * 3;
+                        let old_r = work[j] + c1[0];
+                        let old_g = work[j + 1] + c1[1];
+                        let old_b = work[j + 2] + c1[2];
+                        let [nr, ng, nb] = cache.lookup(old_r, old_g, old_b, palette);
+                        let er = (old_r - nr as f32) * str_clamped;
+                        let eg = (old_g - ng as f32) * str_clamped;
+                        let eb = (old_b - nb as f32) * str_clamped;
+                        if mode == DitherMode::FloydSteinberg {
+                            let wt = 7.0 / 16.0;
+                            c1 = [er * wt, eg * wt, eb * wt];
+                        } else {
+                            let wt = 1.0 / 8.0;
+                            c1 = [c2[0] + er * wt, c2[1] + eg * wt, c2[2] + eb * wt];
+                            c2 = [er * wt, eg * wt, eb * wt];
+                        }
+                    }
 
-                    let xi = x as isize;
+                    row_err.fill([0.0f32; 3]);
+                    row_err[0][0] += c1[0];
+                    row_err[0][1] += c1[1];
+                    row_err[0][2] += c1[2];
+                    if w > 1 {
+                        row_err[1][0] += c2[0];
+                        row_err[1][1] += c2[1];
+                        row_err[1][2] += c2[2];
+                    }
+
                     let yi = y as isize;
-                    if mode == DitherMode::FloydSteinberg {
-                        diffuse(&mut work, xi + 1, yi, er, eg, eb, 7.0 / 16.0);
-                        diffuse(&mut work, xi - 1, yi + 1, er, eg, eb, 3.0 / 16.0);
-                        diffuse(&mut work, xi, yi + 1, er, eg, eb, 5.0 / 16.0);
-                        diffuse(&mut work, xi + 1, yi + 1, er, eg, eb, 1.0 / 16.0);
-                    } else {
-                        let wt = 1.0 / 8.0;
-                        diffuse(&mut work, xi + 1, yi, er, eg, eb, wt);
-                        diffuse(&mut work, xi + 2, yi, er, eg, eb, wt);
-                        diffuse(&mut work, xi - 1, yi + 1, er, eg, eb, wt);
-                        diffuse(&mut work, xi, yi + 1, er, eg, eb, wt);
-                        diffuse(&mut work, xi + 1, yi + 1, er, eg, eb, wt);
-                        diffuse(&mut work, xi, yi + 2, er, eg, eb, wt);
+                    for x in 0..w {
+                        let j = (y * w + x) * 3;
+                        let old_r = work[j] + row_err[x][0];
+                        let old_g = work[j + 1] + row_err[x][1];
+                        let old_b = work[j + 2] + row_err[x][2];
+                        let [nr, ng, nb] = cache.lookup(old_r, old_g, old_b, palette);
+                        let o_idx = (y * w + x) * 4;
+                        out[o_idx] = nr;
+                        out[o_idx + 1] = ng;
+                        out[o_idx + 2] = nb;
+
+                        let er = (old_r - nr as f32) * str_clamped;
+                        let eg = (old_g - ng as f32) * str_clamped;
+                        let eb = (old_b - nb as f32) * str_clamped;
+                        let xi = x as isize;
+                        if mode == DitherMode::FloydSteinberg {
+                            if x + 1 < w {
+                                let wt = 7.0 / 16.0;
+                                row_err[x + 1][0] += er * wt;
+                                row_err[x + 1][1] += eg * wt;
+                                row_err[x + 1][2] += eb * wt;
+                            }
+                            diffuse_wrap(&mut work, xi - 1, yi + 1, er, eg, eb, 3.0 / 16.0);
+                            diffuse_wrap(&mut work, xi, yi + 1, er, eg, eb, 5.0 / 16.0);
+                            diffuse_wrap(&mut work, xi + 1, yi + 1, er, eg, eb, 1.0 / 16.0);
+                        } else {
+                            let wt = 1.0 / 8.0;
+                            if x + 1 < w {
+                                row_err[x + 1][0] += er * wt;
+                                row_err[x + 1][1] += eg * wt;
+                                row_err[x + 1][2] += eb * wt;
+                            }
+                            if x + 2 < w {
+                                row_err[x + 2][0] += er * wt;
+                                row_err[x + 2][1] += eg * wt;
+                                row_err[x + 2][2] += eb * wt;
+                            }
+                            diffuse_wrap(&mut work, xi - 1, yi + 1, er, eg, eb, wt);
+                            diffuse_wrap(&mut work, xi, yi + 1, er, eg, eb, wt);
+                            diffuse_wrap(&mut work, xi + 1, yi + 1, er, eg, eb, wt);
+                            diffuse_wrap(&mut work, xi, yi + 2, er, eg, eb, wt);
+                        }
+                    }
+                }
+            } else {
+                let diffuse = |work: &mut [f32],
+                               nx: isize,
+                               ny: isize,
+                               er: f32,
+                               eg: f32,
+                               eb: f32,
+                               weight: f32| {
+                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                        return;
+                    }
+                    let k = (ny as usize * w + nx as usize) * 3;
+                    work[k] += er * weight;
+                    work[k + 1] += eg * weight;
+                    work[k + 2] += eb * weight;
+                };
+
+                for y in 0..h {
+                    for x in 0..w {
+                        let j = (y * w + x) * 3;
+                        let old_r = work[j];
+                        let old_g = work[j + 1];
+                        let old_b = work[j + 2];
+                        let [nr, ng, nb] = cache.lookup(old_r, old_g, old_b, palette);
+                        let o_idx = (y * w + x) * 4;
+                        out[o_idx] = nr;
+                        out[o_idx + 1] = ng;
+                        out[o_idx + 2] = nb;
+
+                        let er = (old_r - nr as f32) * str_clamped;
+                        let eg = (old_g - ng as f32) * str_clamped;
+                        let eb = (old_b - nb as f32) * str_clamped;
+
+                        let xi = x as isize;
+                        let yi = y as isize;
+                        if mode == DitherMode::FloydSteinberg {
+                            diffuse(&mut work, xi + 1, yi, er, eg, eb, 7.0 / 16.0);
+                            diffuse(&mut work, xi - 1, yi + 1, er, eg, eb, 3.0 / 16.0);
+                            diffuse(&mut work, xi, yi + 1, er, eg, eb, 5.0 / 16.0);
+                            diffuse(&mut work, xi + 1, yi + 1, er, eg, eb, 1.0 / 16.0);
+                        } else {
+                            let wt = 1.0 / 8.0;
+                            diffuse(&mut work, xi + 1, yi, er, eg, eb, wt);
+                            diffuse(&mut work, xi + 2, yi, er, eg, eb, wt);
+                            diffuse(&mut work, xi - 1, yi + 1, er, eg, eb, wt);
+                            diffuse(&mut work, xi, yi + 1, er, eg, eb, wt);
+                            diffuse(&mut work, xi + 1, yi + 1, er, eg, eb, wt);
+                            diffuse(&mut work, xi, yi + 2, er, eg, eb, wt);
+                        }
                     }
                 }
             }
@@ -1047,13 +1246,26 @@ pub fn apply_emboss(
         0.299 * src[p] as f32 + 0.587 * src[p + 1] as f32 + 0.114 * src[p + 2] as f32
     };
 
-    let ox = dx.round() as i64;
-    let oy = dy.round() as i64;
+    let sample_luma_bilinear = |fx: f32, fy: f32| -> f32 {
+        let x0 = fx.floor() as i64;
+        let y0 = fy.floor() as i64;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let l00 = sample_luma(x0, y0);
+        let l10 = sample_luma(x0 + 1, y0);
+        let l01 = sample_luma(x0, y0 + 1);
+        let l11 = sample_luma(x0 + 1, y0 + 1);
+        let top = l00 + (l10 - l00) * tx;
+        let bot = l01 + (l11 - l01) * tx;
+        top + (bot - top) * ty
+    };
 
     for y in 0..h_i {
+        let yf = y as f32;
         for x in 0..w_i {
-            let l_pos = sample_luma(x + ox, y + oy);
-            let l_neg = sample_luma(x - ox, y - oy);
+            let xf = x as f32;
+            let l_pos = sample_luma_bilinear(xf + dx, yf + dy);
+            let l_neg = sample_luma_bilinear(xf - dx, yf - dy);
             let relief = (l_pos - l_neg) * str_c * 0.5;
             let p = (y as usize * w_u + x as usize) * 4;
             for c in 0..3 {
@@ -1070,7 +1282,8 @@ fn hash_noise(x: u32, y: u32, ch: u32, seed: u32) -> f32 {
         .wrapping_mul(374_761_393)
         .wrapping_add(y.wrapping_mul(668_265_263))
         .wrapping_add(ch.wrapping_mul(1_442_695_041))
-        .wrapping_add(seed.wrapping_mul(2_246_822_519));
+        .wrapping_add((seed ^ 0x9E37_79B9).wrapping_mul(2_246_822_519));
+    n ^= 0x85EB_CA6B;
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
     n ^= n >> 16;
     ((n & 0x00FF_FFFF) as f32 / 16_777_215.0) * 2.0 - 1.0
@@ -1173,7 +1386,7 @@ pub fn apply_extended_filters(
 }
 
 /// Apply the full retro filter pipeline in deterministic order:
-/// optional resize -> pixelizer -> palette/dither -> UV dilation.
+/// optional resize -> pixelizer -> posterize -> palette/dither -> UV dilation.
 pub fn apply_retro_filters(
     src: &[u8],
     width: u32,
@@ -1196,12 +1409,24 @@ pub fn apply_retro_filters(
     }
 
     if s.pixelizer_enabled {
-        cur = apply_pixelizer(&cur, cur_w, cur_h, s.pixel_size);
+        cur = apply_pixelizer_with_mode(&cur, cur_w, cur_h, s.pixel_size, s.pixelizer_mode);
+    }
+
+    if s.posterize_levels >= 2 {
+        cur = apply_posterize(&cur, cur_w, cur_h, s.posterize_levels);
     }
 
     if s.dither_enabled {
         let pal = palette_colors(&s.palette);
-        cur = apply_palette_dither(&cur, cur_w, cur_h, &pal, s.dither_mode, s.dither_strength);
+        cur = apply_palette_dither_ex(
+            &cur,
+            cur_w,
+            cur_h,
+            &pal,
+            s.dither_mode,
+            s.dither_strength,
+            s.dither_seamless_wrap,
+        );
     }
 
     if s.uv_dilation_enabled && s.uv_dilation_px > 0 {
@@ -1325,9 +1550,11 @@ mod tests {
             palette: PalettePreset::GameBoy,
             dither_mode: DitherMode::Bayer4x4,
             dither_strength: 0.7,
+            dither_channels: crate::types::ChannelMask::all(),
             seamless_wrap: true,
             uv_dilation_enabled: false,
             uv_dilation_px: 2,
+            ..RetroFilterSettings::default()
         };
         let (out, w, h) = apply_retro_filters(&crate_tex, 64, 64, &settings);
         assert_eq!((w, h), (32, 32));

@@ -1,15 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
-use crate::filters::{apply_retro_filters, resize_rgba};
-use crate::history::{notify_layer_mutated, read_buffer_epochs};
+use crate::filters::{apply_extended_filters, apply_retro_filters, resize_rgba};
+use crate::history::{notify_layer_mutated, read_buffer_epochs, read_ptr_epoch};
 use crate::math::{clamp, lerp};
 use crate::pbr::{apply_channel_mask_neutral, derive_pbr_maps_with_rules};
 use crate::types::{
-    BaseChannelOverrides, BlendMode, BrushAlpha, BrushTool, ChannelId, ChannelMask, ChannelParams,
-    ColorMaskRule, ColorMatchSpace, ImportedScene, Layer, LayerKind, LayerStack, NormalKernel,
-    PaintMaterial, PbrGeneratorOptions, PbrMaps, ResizeFilter, RetroFilterSettings, TabletSettings,
-    MAX_COLOR_MASK_RULES,
+    BaseChannelOverrides, BaseOverrideChannel, BlendMode, BrushAlpha, BrushTool, ChannelId,
+    ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, ExtendedFilterOptions,
+    ImportedScene, Layer, LayerKind, LayerStack, MaskSourceChannel, NormalAlgorithm,
+    NormalFilterKernel, NormalKernel, PaintMaterial, PbrGeneratorOptions, PbrMaps, ResizeFilter,
+    RetroFilterSettings, TabletSettings, MAX_COLOR_MASK_RULES,
 };
 
 #[inline]
@@ -185,6 +186,11 @@ fn hash_pbr_options(options: &PbrGeneratorOptions) -> u64 {
     options.emission_preserve_hue.hash(&mut hasher);
     options.emission_blur_radius.hash(&mut hasher);
     options.emission_sharpen.to_bits().hash(&mut hasher);
+    options.height_algorithm.hash(&mut hasher);
+    options.normal_algorithm.hash(&mut hasher);
+    options.curvature_strength.to_bits().hash(&mut hasher);
+    options.curvature_roughness_influence.to_bits().hash(&mut hasher);
+    options.curvature_diffuse_influence.to_bits().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -243,8 +249,10 @@ fn layer_cache_key_sig(layer: &Layer) -> u64 {
     if let Some(ov) = &layer.base_overrides {
         let mut h_buf = |b: &Option<Vec<u8>>| {
             if let Some(v) = b {
-                (v.as_ptr() as usize).hash(&mut hasher);
+                let ptr = v.as_ptr() as usize;
+                ptr.hash(&mut hasher);
                 v.len().hash(&mut hasher);
+                read_ptr_epoch(ptr).hash(&mut hasher);
             } else {
                 0usize.hash(&mut hasher);
             }
@@ -259,6 +267,13 @@ fn layer_cache_key_sig(layer: &Layer) -> u64 {
     if let Some(flt) = &layer.filter {
         let s = serde_json::to_vec(flt).unwrap_or_default();
         hash_bytes_fnv(&s).hash(&mut hasher);
+    }
+    if let Some(ext) = &layer.extended_filters {
+        1u8.hash(&mut hasher);
+        let s = serde_json::to_vec(ext).unwrap_or_default();
+        hash_bytes_fnv(&s).hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -555,6 +570,201 @@ fn dab_weight(
     dab_weight_ex(dx, dy, r_ceil, radius, eff_size, tool, alpha, 1.0, 0.0)
 }
 
+const CAVITY_AO_DIRS8: [(i32, i32); 8] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
+
+#[inline]
+fn resolve_layer_normal_kernel(
+    params: &ChannelParams,
+    options: &PbrGeneratorOptions,
+) -> (f32, f32, f32) {
+    let kernel = options.normal_kernel_override.unwrap_or_else(|| {
+        match options.normal_algorithm {
+            NormalAlgorithm::FromHeight(alg_k) if alg_k != NormalFilterKernel::Scharr => alg_k,
+            _ => match params.normal_kernel {
+                NormalKernel::Scharr => NormalFilterKernel::Scharr,
+                NormalKernel::Sobel => NormalFilterKernel::Sobel,
+            },
+        }
+    });
+    match kernel {
+        NormalFilterKernel::Scharr => (3.0, 10.0, 16.0),
+        NormalFilterKernel::Sobel => (1.0, 2.0, 4.0),
+        NormalFilterKernel::Prewitt => (1.0, 1.0, 3.0),
+    }
+}
+
+fn encode_height_r16_le(height_map: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(height_map.len() * 2);
+    for &h in height_map {
+        let q = (clamp(h, 0.0, 1.0) * 65535.0).round() as u16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+fn encode_normal_rgba8(normal: &[[f32; 3]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(normal.len() * 4);
+    for &n in normal {
+        out.push(((n[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push(((n[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push(((n[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push(255);
+    }
+    out
+}
+
+fn encode_orm_rgba8(ao: &[f32], roughness: &[f32], metallic: &[f32]) -> Vec<u8> {
+    let count = ao.len().min(roughness.len()).min(metallic.len());
+    let mut out = Vec::with_capacity(count * 4);
+    for i in 0..count {
+        out.push((ao[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((roughness[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((metallic[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push(255);
+    }
+    out
+}
+
+fn encode_emission_rgba8(emission: &[[f32; 3]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(emission.len() * 4);
+    for &e in emission {
+        out.push((e[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((e[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push((e[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        out.push(255);
+    }
+    out
+}
+
+#[inline]
+fn decode_height_override_pixel(hbuf: &[u8], count: usize, i: usize) -> Option<f32> {
+    if hbuf.len() == count.saturating_mul(2) {
+        let off = i * 2;
+        if off + 1 < hbuf.len() {
+            let v = u16::from_le_bytes([hbuf[off], hbuf[off + 1]]) as f32 / 65535.0;
+            return Some(clamp(v, 0.0, 1.0));
+        }
+    } else if hbuf.len() >= count.saturating_mul(4) {
+        let p = i * 4;
+        if p + 2 < hbuf.len() {
+            let luma = (0.299 * hbuf[p] as f32
+                + 0.587 * hbuf[p + 1] as f32
+                + 0.114 * hbuf[p + 2] as f32)
+                / 255.0;
+            return Some(clamp(luma, 0.0, 1.0));
+        }
+    }
+    None
+}
+
+fn decode_height_override_into(hbuf: &[u8], count: usize, dst: &mut [f32]) -> bool {
+    if count == 0 || dst.len() < count {
+        return false;
+    }
+    if hbuf.len() == count.saturating_mul(2) {
+        for i in 0..count {
+            let v = u16::from_le_bytes([hbuf[i * 2], hbuf[i * 2 + 1]]) as f32 / 65535.0;
+            dst[i] = clamp(v, 0.0, 1.0);
+        }
+        true
+    } else if hbuf.len() >= count.saturating_mul(4) {
+        for i in 0..count {
+            let p = i * 4;
+            let luma = (0.299 * hbuf[p] as f32
+                + 0.587 * hbuf[p + 1] as f32
+                + 0.114 * hbuf[p + 2] as f32)
+                / 255.0;
+            dst[i] = clamp(luma, 0.0, 1.0);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn resize_r16_le(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResizeFilter,
+) -> Vec<u8> {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let src_count = (sw as usize).saturating_mul(sh as usize);
+    let dst_count = (dw as usize).saturating_mul(dh as usize);
+    if src.len() < src_count * 2 {
+        return vec![0u8; dst_count * 2];
+    }
+    let read_u16 = |x: u32, y: u32| -> f32 {
+        let idx = ((y as usize) * (sw as usize) + (x as usize)) * 2;
+        u16::from_le_bytes([src[idx], src[idx + 1]]) as f32
+    };
+    let mut out = Vec::with_capacity(dst_count * 2);
+    match filter {
+        ResizeFilter::Nearest => {
+            for y in 0..dh {
+                let sy = ((y as u64 * sh as u64) / dh as u64).min(sh as u64 - 1) as u32;
+                for x in 0..dw {
+                    let sx = ((x as u64 * sw as u64) / dw as u64).min(sw as u64 - 1) as u32;
+                    let idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 2;
+                    out.push(src[idx]);
+                    out.push(src[idx + 1]);
+                }
+            }
+        }
+        ResizeFilter::Bilinear => {
+            for y in 0..dh {
+                let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5)
+                    .clamp(0.0, (sh - 1) as f32);
+                let y0 = fy.floor() as u32;
+                let y1 = (y0 + 1).min(sh - 1);
+                let ty = fy - y0 as f32;
+                for x in 0..dw {
+                    let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5)
+                        .clamp(0.0, (sw - 1) as f32);
+                    let x0 = fx.floor() as u32;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let tx = fx - x0 as f32;
+                    let top = lerp(read_u16(x0, y0), read_u16(x1, y0), tx);
+                    let bot = lerp(read_u16(x0, y1), read_u16(x1, y1), tx);
+                    let q = lerp(top, bot, ty).round().clamp(0.0, 65535.0) as u16;
+                    out.extend_from_slice(&q.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resize_height_override(
+    buf: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResizeFilter,
+) -> Vec<u8> {
+    let src_count = (src_w.max(1) as usize).saturating_mul(src_h.max(1) as usize);
+    if buf.len() == src_count.saturating_mul(2) {
+        resize_r16_le(buf, src_w, src_h, dst_w, dst_h, filter)
+    } else {
+        resize_rgba(buf, src_w, src_h, dst_w, dst_h, filter, true)
+    }
+}
+
 fn derive_base_layer_maps(
     layer: &Layer,
     w: u32,
@@ -576,37 +786,32 @@ fn derive_base_layer_maps(
     if let Some(ov) = &layer.base_overrides {
         let mut opt = options.clone();
         opt.sanitize_finite();
-        if let Some(hbuf) = &ov.height {
-            if hbuf.len() >= count * 4 {
-                for i in 0..count {
-                    let p = i * 4;
-                    let luma = (0.299 * hbuf[p] as f32
-                        + 0.587 * hbuf[p + 1] as f32
-                        + 0.114 * hbuf[p + 2] as f32)
-                        / 255.0;
-                    derived.height_map[i] = clamp(luma, 0.0, 1.0);
-                }
-                crate::pbr::apply_scalar_blur_sharpen(
-                    &mut derived.height_map,
+        let has_height_ov = ov
+            .height
+            .as_ref()
+            .is_some_and(|hbuf| decode_height_override_into(hbuf, count, &mut derived.height_map));
+        if has_height_ov {
+            crate::pbr::apply_scalar_blur_sharpen(
+                &mut derived.height_map,
+                w,
+                h,
+                opt.height_blur_radius,
+                opt.height_sharpen,
+                params.seamless,
+                0.0,
+                1.0,
+            );
+            if ov.normal.is_none() {
+                derived.normal =
+                    compute_normals_from_height(&derived.height_map, w, h, params, &opt);
+                crate::pbr::apply_normal_blur_sharpen(
+                    &mut derived.normal,
                     w,
                     h,
-                    opt.height_blur_radius,
-                    opt.height_sharpen,
+                    opt.normal_blur_radius,
+                    opt.normal_sharpen,
                     params.seamless,
-                    0.0,
-                    1.0,
                 );
-                if ov.normal.is_none() {
-                    derived.normal = compute_normals_from_height(&derived.height_map, w, h, params);
-                    crate::pbr::apply_normal_blur_sharpen(
-                        &mut derived.normal,
-                        w,
-                        h,
-                        opt.normal_blur_radius,
-                        opt.normal_sharpen,
-                        params.seamless,
-                    );
-                }
             }
         }
         if let Some(nbuf) = &ov.normal {
@@ -626,6 +831,35 @@ fn derive_base_layer_maps(
                     opt.normal_sharpen,
                     params.seamless,
                 );
+                if !has_height_ov {
+                    let mut integrated = crate::pbr::frankot_chellappa_normal_to_height(
+                        &derived.normal,
+                        w,
+                        h,
+                        params.seamless,
+                        params.normal_flip_y,
+                    );
+                    let h_range = (opt.height_white_level - opt.height_black_level).max(0.01);
+                    for hval in &mut integrated {
+                        let mut v = ((*hval - 0.5) * params.height_contrast + 0.5).clamp(0.0, 1.0);
+                        if params.height_invert {
+                            v = 1.0 - v;
+                        }
+                        v = ((v - opt.height_black_level) / h_range).clamp(0.0, 1.0);
+                        *hval = v;
+                    }
+                    crate::pbr::apply_scalar_blur_sharpen(
+                        &mut integrated,
+                        w,
+                        h,
+                        opt.height_blur_radius,
+                        opt.height_sharpen,
+                        params.seamless,
+                        0.0,
+                        1.0,
+                    );
+                    derived.height_map = integrated;
+                }
             }
         }
         if let Some(obuf) = &ov.orm {
@@ -790,6 +1024,25 @@ fn apply_paint_fill_pixel(
     mat_a: f32,
     mat_e: [f32; 3],
 ) {
+    apply_paint_fill_pixel_ex(
+        out, layer, i, base_op, mat_h, mat_r, mat_m, mat_a, mat_e, true,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_paint_fill_pixel_ex(
+    out: &mut PbrMaps,
+    layer: &Layer,
+    i: usize,
+    base_op: f32,
+    mat_h: f32,
+    mat_r: f32,
+    mat_m: f32,
+    mat_a: f32,
+    mat_e: [f32; 3],
+    write_ao: bool,
+) {
     let p = i * 4;
     let mask_w = layer
         .mask
@@ -843,7 +1096,7 @@ fn apply_paint_fill_pixel(
             1.0,
         );
     }
-    if layer.channels.ao {
+    if write_ao && layer.channels.ao {
         out.ao[i] = clamp(
             blend_scalar(out.ao[i], mat_a, layer.blend_mode, w_eff),
             0.0,
@@ -854,6 +1107,139 @@ fn apply_paint_fill_pixel(
         for c in 0..3 {
             out.emission[i][c] =
                 blend_scalar(out.emission[i][c], mat_e[c], layer.blend_mode, w_eff).max(0.0);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_paint_fill_pixel_with_overrides(
+    out: &mut PbrMaps,
+    layer: &Layer,
+    ov: &BaseChannelOverrides,
+    count: usize,
+    i: usize,
+    base_op: f32,
+    mat_h: f32,
+    mat_r: f32,
+    mat_m: f32,
+    mat_a: f32,
+    mat_e: [f32; 3],
+    write_normal: bool,
+    write_ao: bool,
+) {
+    let p = i * 4;
+    let mask_w = layer
+        .mask
+        .as_ref()
+        .and_then(|m| m.get(i).copied())
+        .map(|v| v as f32 / 255.0)
+        .unwrap_or(1.0);
+
+    let src_rgba = if layer.kind == LayerKind::Fill {
+        layer.material.color
+    } else if p + 3 < layer.rgba.len() {
+        [
+            layer.rgba[p],
+            layer.rgba[p + 1],
+            layer.rgba[p + 2],
+            layer.rgba[p + 3],
+        ]
+    } else {
+        [0, 0, 0, 0]
+    };
+
+    let w_eff = base_op * mask_w * (src_rgba[3] as f32 / 255.0);
+    if w_eff <= 0.0 {
+        return;
+    }
+
+    if layer.channels.diffuse {
+        out.diffuse[p] = blend_u8(out.diffuse[p], src_rgba[0], layer.blend_mode, w_eff);
+        out.diffuse[p + 1] = blend_u8(out.diffuse[p + 1], src_rgba[1], layer.blend_mode, w_eff);
+        out.diffuse[p + 2] = blend_u8(out.diffuse[p + 2], src_rgba[2], layer.blend_mode, w_eff);
+        out.diffuse[p + 3] = 255;
+    }
+    if layer.channels.height {
+        let h_val = ov
+            .height
+            .as_ref()
+            .and_then(|buf| decode_height_override_pixel(buf, count, i))
+            .unwrap_or(mat_h);
+        out.height_map[i] = clamp(
+            blend_scalar(out.height_map[i], h_val, layer.blend_mode, w_eff),
+            0.0,
+            1.0,
+        );
+    }
+    if write_normal && layer.channels.normal {
+        if let Some(nbuf) = &ov.normal {
+            if p + 2 < nbuf.len() {
+                let src_n = normalize3([
+                    nbuf[p] as f32 / 255.0 * 2.0 - 1.0,
+                    nbuf[p + 1] as f32 / 255.0 * 2.0 - 1.0,
+                    nbuf[p + 2] as f32 / 255.0 * 2.0 - 1.0,
+                ]);
+                let dst_n = out.normal[i];
+                out.normal[i] = normalize3([
+                    lerp(dst_n[0], src_n[0], w_eff),
+                    lerp(dst_n[1], src_n[1], w_eff),
+                    lerp(dst_n[2], src_n[2], w_eff),
+                ]);
+            }
+        }
+    }
+    let (a_val, r_val, m_val) = if let Some(obuf) = &ov.orm {
+        if p + 2 < obuf.len() {
+            (
+                clamp(obuf[p] as f32 / 255.0, 0.0, 1.0),
+                clamp(obuf[p + 1] as f32 / 255.0, 0.04, 1.0),
+                clamp(obuf[p + 2] as f32 / 255.0, 0.0, 1.0),
+            )
+        } else {
+            (mat_a, mat_r, mat_m)
+        }
+    } else {
+        (mat_a, mat_r, mat_m)
+    };
+    if layer.channels.roughness {
+        out.roughness[i] = clamp(
+            blend_scalar(out.roughness[i], r_val, layer.blend_mode, w_eff),
+            0.04,
+            1.0,
+        );
+    }
+    if layer.channels.metallic {
+        out.metallic[i] = clamp(
+            blend_scalar(out.metallic[i], m_val, layer.blend_mode, w_eff),
+            0.0,
+            1.0,
+        );
+    }
+    if write_ao && layer.channels.ao {
+        out.ao[i] = clamp(
+            blend_scalar(out.ao[i], a_val, layer.blend_mode, w_eff),
+            0.0,
+            1.0,
+        );
+    }
+    if layer.channels.emission {
+        let e_val = if let Some(ebuf) = &ov.emission {
+            if p + 2 < ebuf.len() {
+                [
+                    ebuf[p] as f32 / 255.0,
+                    ebuf[p + 1] as f32 / 255.0,
+                    ebuf[p + 2] as f32 / 255.0,
+                ]
+            } else {
+                mat_e
+            }
+        } else {
+            mat_e
+        };
+        for c in 0..3 {
+            out.emission[i][c] =
+                blend_scalar(out.emission[i][c], e_val[c], layer.blend_mode, w_eff).max(0.0);
         }
     }
 }
@@ -881,6 +1267,8 @@ impl LayerStack {
             filter: None,
             mask: None,
             base_overrides: None,
+            locked: false,
+            extended_filters: None,
         };
         Self {
             width: w,
@@ -926,6 +1314,8 @@ impl LayerStack {
             filter: None,
             mask: None,
             base_overrides: None,
+            locked: false,
+            extended_filters: None,
         });
         let idx = self.layers.len() - 1;
         self.selected_index = idx;
@@ -947,7 +1337,12 @@ impl LayerStack {
         self.height = h;
 
         let base_idx = match self.layers.iter().rposition(|l| l.kind == LayerKind::Base) {
-            Some(idx) => idx,
+            Some(idx) => {
+                if self.layers[idx].locked {
+                    return;
+                }
+                idx
+            }
             None => {
                 let id = self.alloc_id();
                 let count = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -970,6 +1365,8 @@ impl LayerStack {
                         filter: None,
                         mask: None,
                         base_overrides: None,
+                        locked: false,
+                        extended_filters: None,
                     },
                 );
                 0
@@ -1059,6 +1456,8 @@ impl LayerStack {
             filter: None,
             mask: None,
             base_overrides: None,
+            locked: false,
+            extended_filters: None,
         });
         let idx = self.layers.len() - 1;
         self.selected_index = idx;
@@ -1091,6 +1490,8 @@ impl LayerStack {
             filter: None,
             mask: None,
             base_overrides: None,
+            locked: false,
+            extended_filters: None,
         });
         let idx = self.layers.len() - 1;
         self.selected_index = idx;
@@ -1100,10 +1501,24 @@ impl LayerStack {
     pub fn add_filter_layer(
         &mut self,
         name: impl Into<String>,
+        filter: RetroFilterSettings,
+        channels: ChannelMask,
+    ) -> usize {
+        self.add_filter_layer_ex(name, filter, None, channels)
+    }
+
+    pub fn add_filter_layer_ex(
+        &mut self,
+        name: impl Into<String>,
         mut filter: RetroFilterSettings,
+        extended_filters: Option<ExtendedFilterOptions>,
         channels: ChannelMask,
     ) -> usize {
         filter.sanitize_finite();
+        let ext = extended_filters.map(|mut e| {
+            e.sanitize_finite();
+            e
+        });
         let id = self.alloc_id();
         self.layers.push(Layer {
             id,
@@ -1118,14 +1533,88 @@ impl LayerStack {
             filter: Some(filter),
             mask: None,
             base_overrides: None,
+            locked: false,
+            extended_filters: ext,
         });
         let idx = self.layers.len() - 1;
         self.selected_index = idx;
         idx
     }
 
+    pub fn set_filter_layer_extended(
+        &mut self,
+        index: usize,
+        extended_filters: Option<ExtendedFilterOptions>,
+    ) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.locked || layer.kind != LayerKind::Filter {
+            return false;
+        }
+        layer.extended_filters = extended_filters.map(|mut e| {
+            e.sanitize_finite();
+            e
+        });
+        notify_layer_mutated(layer);
+        true
+    }
+
+    pub fn is_layer_locked(&self, index: usize) -> bool {
+        self.layers.get(index).is_some_and(|l| l.locked)
+    }
+
+    pub fn set_locked(&mut self, index: usize, locked: bool) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        layer.locked = locked;
+        true
+    }
+
+    pub fn toggle_locked(&mut self, index: usize) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        layer.locked = !layer.locked;
+        true
+    }
+
+    pub fn should_preserve_non_diffuse_under_global_filters(&self) -> bool {
+        self.layers.iter().any(|l| {
+            if !l.visible || l.opacity <= 0.0 {
+                return false;
+            }
+            if l.mask.as_ref().is_some_and(|m| m.iter().all(|&v| v == 0)) {
+                return false;
+            }
+            if l.base_overrides
+                .as_ref()
+                .is_some_and(BaseChannelOverrides::has_any)
+            {
+                return match l.kind {
+                    LayerKind::Paint => l.rgba.chunks_exact(4).any(|px| px[3] > 0),
+                    LayerKind::Fill => l.material.color[3] > 0,
+                    _ => true,
+                };
+            }
+            let has_non_diffuse = l.channels.height
+                || l.channels.normal
+                || l.channels.roughness
+                || l.channels.metallic
+                || l.channels.ao
+                || l.channels.emission;
+            match l.kind {
+                LayerKind::Paint => has_non_diffuse && l.rgba.chunks_exact(4).any(|px| px[3] > 0),
+                LayerKind::Fill => has_non_diffuse && l.material.color[3] > 0,
+                LayerKind::Filter => l.channels != ChannelMask::all(),
+                LayerKind::Base => false,
+            }
+        })
+    }
+
     pub fn remove_layer(&mut self, index: usize) -> bool {
-        if self.layers.len() <= 1 || index >= self.layers.len() {
+        if self.layers.len() <= 1 || index >= self.layers.len() || self.layers[index].locked {
             return false;
         }
         self.layers.remove(index);
@@ -1138,7 +1627,7 @@ impl LayerStack {
     }
 
     pub fn move_layer(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.layers.len() || to >= self.layers.len() {
+        if from >= self.layers.len() || to >= self.layers.len() || self.layers[from].locked {
             return false;
         }
         if from == to {
@@ -1184,6 +1673,9 @@ impl LayerStack {
 
     pub fn toggle_channel(&mut self, index: usize, ch: ChannelId) -> bool {
         if let Some(layer) = self.layers.get_mut(index) {
+            if layer.locked {
+                return false;
+            }
             let cur = layer.channels.is_enabled(ch);
             layer.channels.set(ch, !cur);
             true
@@ -1194,6 +1686,9 @@ impl LayerStack {
 
     pub fn set_channel(&mut self, index: usize, ch: ChannelId, enabled: bool) -> bool {
         if let Some(layer) = self.layers.get_mut(index) {
+            if layer.locked {
+                return false;
+            }
             layer.channels.set(ch, enabled);
             true
         } else {
@@ -1203,6 +1698,9 @@ impl LayerStack {
 
     pub fn set_opacity(&mut self, index: usize, opacity: f32) -> bool {
         if let Some(layer) = self.layers.get_mut(index) {
+            if layer.locked {
+                return false;
+            }
             layer.opacity = clamp(opacity, 0.0, 1.0);
             true
         } else {
@@ -1212,6 +1710,9 @@ impl LayerStack {
 
     pub fn set_blend_mode(&mut self, index: usize, mode: BlendMode) -> bool {
         if let Some(layer) = self.layers.get_mut(index) {
+            if layer.locked {
+                return false;
+            }
             layer.blend_mode = mode;
             true
         } else {
@@ -1222,6 +1723,9 @@ impl LayerStack {
     pub fn add_mask(&mut self, index: usize, initial_value: u8) -> bool {
         let count = (self.width.max(1) as usize).saturating_mul(self.height.max(1) as usize);
         if let Some(layer) = self.layers.get_mut(index) {
+            if layer.locked {
+                return false;
+            }
             layer.mask = Some(vec![initial_value; count]);
             notify_layer_mutated(layer);
             true
@@ -1232,7 +1736,14 @@ impl LayerStack {
 
     pub fn remove_mask(&mut self, index: usize) -> bool {
         if let Some(layer) = self.layers.get_mut(index) {
-            layer.mask.take().is_some()
+            if layer.locked {
+                return false;
+            }
+            let removed = layer.mask.take().is_some();
+            if removed {
+                notify_layer_mutated(layer);
+            }
+            removed
         } else {
             false
         }
@@ -1242,6 +1753,9 @@ impl LayerStack {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
+        if layer.locked {
+            return false;
+        }
         let Some(mask) = layer.mask.as_mut() else {
             return false;
         };
@@ -1256,6 +1770,9 @@ impl LayerStack {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
+        if layer.locked {
+            return false;
+        }
         let Some(mask) = layer.mask.as_mut() else {
             return false;
         };
@@ -1269,6 +1786,9 @@ impl LayerStack {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
+        if layer.locked {
+            return false;
+        }
         let mut mask = vec![255u8; count];
         for (i, m) in mask.iter_mut().enumerate() {
             let p = i * 4;
@@ -1285,10 +1805,196 @@ impl LayerStack {
         true
     }
 
+    pub fn fill_mask_from_channel(
+        &mut self,
+        layer_idx: usize,
+        source: MaskSourceChannel,
+        maps: &PbrMaps,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 || maps.width != self.width || maps.height != self.height {
+            return false;
+        }
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let count = (self.width as usize).saturating_mul(self.height as usize);
+        let mut mask = vec![255u8; count];
+        match source {
+            MaskSourceChannel::Luma => {
+                if maps.diffuse.len() < count * 4 {
+                    return false;
+                }
+                for (i, m) in mask.iter_mut().enumerate() {
+                    let p = i * 4;
+                    let luma = 0.299 * maps.diffuse[p] as f32
+                        + 0.587 * maps.diffuse[p + 1] as f32
+                        + 0.114 * maps.diffuse[p + 2] as f32;
+                    let a = maps.diffuse[p + 3] as f32 / 255.0;
+                    *m = (luma * a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            MaskSourceChannel::Height => {
+                if maps.height_map.len() < count {
+                    return false;
+                }
+                for (i, m) in mask.iter_mut().enumerate() {
+                    *m = (maps.height_map[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            MaskSourceChannel::Ao => {
+                if maps.ao.len() < count {
+                    return false;
+                }
+                for (i, m) in mask.iter_mut().enumerate() {
+                    *m = (maps.ao[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            MaskSourceChannel::Curvature => {
+                if maps.normal.len() < count {
+                    return false;
+                }
+                let curv =
+                    crate::pbr::compute_curvature_map(&maps.normal, self.width, self.height, 2.0, true);
+                if curv.len() < count {
+                    return false;
+                }
+                for (i, m) in mask.iter_mut().enumerate() {
+                    *m = (curv[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        layer.mask = Some(mask);
+        notify_layer_mutated(layer);
+        true
+    }
+
+    pub fn set_base_override_rgba(
+        &mut self,
+        layer_idx: usize,
+        ch: BaseOverrideChannel,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        filter: ResizeFilter,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let expected_src = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+        if rgba.len() < expected_src {
+            return false;
+        }
+        let w = self.width;
+        let h = self.height;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.locked || layer.kind != LayerKind::Base {
+            return false;
+        }
+        let fitted = if src_w == w && src_h == h && rgba.len() == expected_src {
+            rgba.to_vec()
+        } else {
+            resize_rgba(&rgba[..expected_src], src_w, src_h, w, h, filter, true)
+        };
+        let ov = layer
+            .base_overrides
+            .get_or_insert_with(BaseChannelOverrides::default);
+        match ch {
+            BaseOverrideChannel::Height => ov.height = Some(fitted),
+            BaseOverrideChannel::Normal => ov.normal = Some(fitted),
+            BaseOverrideChannel::Orm => ov.orm = Some(fitted),
+            BaseOverrideChannel::Emission => ov.emission = Some(fitted),
+        }
+        notify_layer_mutated(layer);
+        true
+    }
+
+    pub fn set_base_override_height_r16(
+        &mut self,
+        layer_idx: usize,
+        r16: &[u16],
+        src_w: u32,
+        src_h: u32,
+        filter: ResizeFilter,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let src_count = (src_w as usize).saturating_mul(src_h as usize);
+        if r16.len() < src_count {
+            return false;
+        }
+        let w = self.width;
+        let h = self.height;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.locked || layer.kind != LayerKind::Base {
+            return false;
+        }
+        let mut le_bytes = Vec::with_capacity(src_count * 2);
+        for &v in &r16[..src_count] {
+            le_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let fitted = if src_w == w && src_h == h {
+            le_bytes
+        } else {
+            resize_r16_le(&le_bytes, src_w, src_h, w, h, filter)
+        };
+        let ov = layer
+            .base_overrides
+            .get_or_insert_with(BaseChannelOverrides::default);
+        ov.height = Some(fitted);
+        notify_layer_mutated(layer);
+        true
+    }
+
+    pub fn clear_base_override(&mut self, layer_idx: usize, ch: BaseOverrideChannel) -> bool {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let Some(ov) = layer.base_overrides.as_mut() else {
+            return false;
+        };
+        if !ov.has(ch) {
+            return false;
+        }
+        ov.clear(ch);
+        if ov.is_empty() {
+            layer.base_overrides = None;
+        }
+        notify_layer_mutated(layer);
+        true
+    }
+
+    pub fn clear_all_base_overrides(&mut self, layer_idx: usize) -> bool {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let had = layer.base_overrides.take().is_some();
+        if had {
+            notify_layer_mutated(layer);
+        }
+        had
+    }
+
     pub fn rename_layer(&mut self, index: usize, name: impl Into<String>) -> bool {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
+        if layer.locked {
+            return false;
+        }
         let raw = name.into();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1312,7 +2018,7 @@ impl LayerStack {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
-        if layer.kind != LayerKind::Paint {
+        if layer.locked || layer.kind != LayerKind::Paint {
             return false;
         }
         let expected = (self.width.max(1) as usize)
@@ -1328,7 +2034,7 @@ impl LayerStack {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
-        if !matches!(layer.kind, LayerKind::Base | LayerKind::Paint) {
+        if layer.locked || !matches!(layer.kind, LayerKind::Base | LayerKind::Paint) {
             return false;
         }
         let w = self.width.max(1);
@@ -1336,6 +2042,9 @@ impl LayerStack {
         let mut s = settings.clone();
         s.sanitize_finite();
         s.target_size = None;
+        if s.dither_enabled && !s.dither_channels.diffuse {
+            s.dither_enabled = false;
+        }
         let (filtered, fw, fh) = apply_retro_filters(&layer.rgba, w, h, &s);
         layer.rgba = if fw == w && fh == h {
             filtered
@@ -1347,40 +2056,42 @@ impl LayerStack {
     }
 
     pub fn flatten_visible(&mut self, params: &ChannelParams) -> bool {
-        if self.layers.is_empty() || !self.layers.iter().any(|l| l.visible) {
+        self.flatten_visible_with_options(
+            params,
+            &PbrGeneratorOptions::default(),
+            &ChannelMask::all(),
+            &[],
+        )
+    }
+
+    pub fn flatten_visible_with_options(
+        &mut self,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        material_mask: &ChannelMask,
+        rules: &[ColorMaskRule],
+    ) -> bool {
+        if self.layers.is_empty()
+            || !self.layers.iter().any(|l| l.visible)
+            || self.layers.iter().any(|l| l.locked)
+        {
             return false;
         }
-        let w = self.width.max(1);
-        let h = self.height.max(1);
-        let count = (w as usize).saturating_mul(h as usize);
-        let maps = self.composite(params);
+        let mut cache = CompositeCache::new();
+        let mut maps = PbrMaps::neutral(0, 0);
+        self.composite_with_cache_with_rules_into(
+            params,
+            options,
+            material_mask,
+            rules,
+            &mut cache,
+            &mut maps,
+        );
 
-        let mut h_buf = vec![0u8; count * 4];
-        let mut n_buf = vec![0u8; count * 4];
-        let mut orm_buf = vec![0u8; count * 4];
-        let mut e_buf = vec![0u8; count * 4];
-        for i in 0..count {
-            let p = i * 4;
-            let hv = (maps.height_map[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            h_buf[p..p + 4].copy_from_slice(&[hv, hv, hv, 255]);
-
-            let n = maps.normal[i];
-            n_buf[p] = ((n[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            n_buf[p + 1] = ((n[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            n_buf[p + 2] = ((n[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            n_buf[p + 3] = 255;
-
-            orm_buf[p] = (maps.ao[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            orm_buf[p + 1] = (maps.roughness[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            orm_buf[p + 2] = (maps.metallic[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            orm_buf[p + 3] = 255;
-
-            let e = maps.emission[i];
-            e_buf[p] = (e[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            e_buf[p + 1] = (e[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            e_buf[p + 2] = (e[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            e_buf[p + 3] = 255;
-        }
+        let h_buf = encode_height_r16_le(&maps.height_map);
+        let n_buf = encode_normal_rgba8(&maps.normal);
+        let orm_buf = encode_orm_rgba8(&maps.ao, &maps.roughness, &maps.metallic);
+        let e_buf = encode_emission_rgba8(&maps.emission);
 
         let id = self.alloc_id();
         self.layers = vec![Layer {
@@ -1390,7 +2101,7 @@ impl LayerStack {
             visible: true,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
-            channels: ChannelMask::all(),
+            channels: *material_mask,
             rgba: maps.diffuse,
             material: PaintMaterial::default(),
             filter: None,
@@ -1401,13 +2112,34 @@ impl LayerStack {
                 orm: Some(orm_buf),
                 emission: Some(e_buf),
             }),
+            locked: false,
+            extended_filters: None,
         }];
+        notify_layer_mutated(&self.layers[0]);
         self.selected_index = 0;
         true
     }
 
     pub fn merge_down(&mut self, index: usize) -> bool {
+        self.merge_down_with_options(
+            index,
+            &ChannelParams::default(),
+            &PbrGeneratorOptions::default(),
+            &[],
+        )
+    }
+
+    pub fn merge_down_with_options(
+        &mut self,
+        index: usize,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        rules: &[ColorMaskRule],
+    ) -> bool {
         if index == 0 || index >= self.layers.len() {
+            return false;
+        }
+        if self.layers[index].locked || self.layers[index - 1].locked {
             return false;
         }
         let upper_kind = self.layers[index].kind;
@@ -1425,90 +2157,939 @@ impl LayerStack {
 
         let upper = self.layers[index].clone();
         let upper_op = clamp(upper.opacity, 0.0, 1.0);
-        let upper_active = upper.visible && upper_op > 0.0 && upper.channels.diffuse;
+        let upper_active = upper.visible && upper_op > 0.0 && upper.channels.any_enabled();
 
         if upper_active {
-            let lower = &mut self.layers[index - 1];
-            if lower.rgba.len() != expected_rgba {
-                lower.rgba = fit_rgba_to_size(
-                    std::mem::take(&mut lower.rgba),
-                    w,
-                    h,
-                    ResizeFilter::Nearest,
-                );
+            let upper_has_non_diffuse = upper.channels.height
+                || upper.channels.normal
+                || upper.channels.roughness
+                || upper.channels.metallic
+                || upper.channels.ao
+                || upper.channels.emission;
+            let lower_has_overrides = self.layers[index - 1]
+                .base_overrides
+                .as_ref()
+                .is_some_and(BaseChannelOverrides::has_any);
+            let upper_has_overrides = upper
+                .base_overrides
+                .as_ref()
+                .is_some_and(BaseChannelOverrides::has_any);
+            let lower_ref_0 = &self.layers[index - 1];
+            let lower_has_non_diffuse = lower_ref_0.channels.height
+                || lower_ref_0.channels.normal
+                || lower_ref_0.channels.roughness
+                || lower_ref_0.channels.metallic
+                || lower_ref_0.channels.ao
+                || lower_ref_0.channels.emission;
+            if lower_kind == LayerKind::Paint
+                && ((!upper.channels.diffuse
+                    && upper_has_non_diffuse
+                    && lower_ref_0.channels.diffuse)
+                    || (upper.channels.diffuse
+                        && !lower_ref_0.channels.diffuse
+                        && lower_has_non_diffuse))
+            {
+                return false;
             }
+            let lower_needs_base_pbr_bake = lower_kind == LayerKind::Base
+                && lower_has_non_diffuse
+                && (!lower_ref_0.channels.diffuse
+                    || !lower_ref_0.visible
+                    || clamp(lower_ref_0.opacity, 0.0, 1.0) < 1.0
+                    || lower_ref_0.mask.is_some()
+                    || lower_ref_0.blend_mode != BlendMode::Normal
+                    || lower_ref_0.rgba.len() != expected_rgba
+                    || lower_ref_0.rgba.chunks_exact(4).any(|px| px[3] < 255));
+            let need_pbr_merge = upper_has_non_diffuse
+                || lower_has_overrides
+                || upper_has_overrides
+                || lower_needs_base_pbr_bake;
 
-            let lower_op = clamp(lower.opacity, 0.0, 1.0);
-            let lower_needs_bake = !lower.visible
-                || !lower.channels.diffuse
-                || lower_op < 1.0
-                || lower.mask.is_some();
-
-            if lower_needs_bake {
-                let lower_vis = if lower.visible && lower.channels.diffuse {
-                    lower_op
-                } else {
-                    0.0
-                };
-                for i in 0..count {
-                    let p = i * 4;
-                    let mask_w = lower
-                        .mask
-                        .as_ref()
-                        .and_then(|m| m.get(i).copied())
-                        .map(|v| v as f32 / 255.0)
-                        .unwrap_or(1.0);
-                    let eff_a = (lower.rgba[p + 3] as f32 / 255.0) * lower_vis * mask_w;
-                    lower.rgba[p + 3] = (clamp(eff_a, 0.0, 1.0) * 255.0).round() as u8;
-                }
-                lower.visible = true;
-                lower.opacity = 1.0;
-                lower.mask = None;
-                lower.channels.diffuse = true;
-            }
-
-            for i in 0..count {
-                let p = i * 4;
-                let mask_w = upper
-                    .mask
-                    .as_ref()
-                    .and_then(|m| m.get(i).copied())
-                    .map(|v| v as f32 / 255.0)
-                    .unwrap_or(1.0);
-                let src = if upper.kind == LayerKind::Fill {
-                    upper.material.color
-                } else if p + 3 < upper.rgba.len() {
-                    [
-                        upper.rgba[p],
-                        upper.rgba[p + 1],
-                        upper.rgba[p + 2],
-                        upper.rgba[p + 3],
-                    ]
-                } else {
-                    [0, 0, 0, 0]
-                };
-                let w_eff = upper_op * mask_w * (src[3] as f32 / 255.0);
-                if w_eff <= 0.0 {
-                    continue;
-                }
-
-                let dst_a = lower.rgba[p + 3] as f32 / 255.0;
-                let out_a = w_eff + dst_a * (1.0 - w_eff);
-                if out_a > 1e-6 {
-                    for c in 0..3 {
-                        let d = lower.rgba[p + c] as f32 / 255.0;
-                        let s = src[c] as f32 / 255.0;
-                        let blended = blend_scalar(d, s, upper.blend_mode, 1.0);
-                        let out_c = (d * dst_a * (1.0 - w_eff)
-                            + s * (1.0 - dst_a) * w_eff
-                            + blended * dst_a * w_eff)
-                            / out_a;
-                        lower.rgba[p + c] = (clamp(out_c, 0.0, 1.0) * 255.0).round() as u8;
+            if lower_kind == LayerKind::Base {
+                let mut baked_pbr = if need_pbr_merge {
+                    let lower_ref = &self.layers[index - 1];
+                    let lower_op = clamp(lower_ref.opacity, 0.0, 1.0);
+                    let mut baked = PbrMaps::neutral(w, h);
+                    if lower_ref.visible && lower_op > 0.0 {
+                        let lower_maps =
+                            derive_base_layer_maps(lower_ref, w, h, params, options, rules);
+                        let has_matching_rgba = lower_ref.rgba.len() == expected_rgba;
+                        for i in 0..count {
+                            let p = i * 4;
+                            let mask_w = lower_ref
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let alpha_b = if has_matching_rgba {
+                                lower_ref.rgba[p + 3] as f32 / 255.0
+                            } else {
+                                lower_maps.diffuse[p + 3] as f32 / 255.0
+                            };
+                            let w_eff = lower_op * mask_w * alpha_b;
+                            if w_eff > 0.0 {
+                                blend_pbr_pixel(
+                                    &mut baked,
+                                    &lower_maps,
+                                    i,
+                                    &lower_ref.channels,
+                                    lower_ref.blend_mode,
+                                    w_eff,
+                                );
+                            }
+                        }
                     }
-                    lower.rgba[p + 3] = (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+
+                    let has_ov_normal = upper
+                        .base_overrides
+                        .as_ref()
+                        .is_some_and(|ov| ov.normal.as_ref().is_some_and(|b| b.len() >= count * 4));
+                    let need_normal_delta =
+                        upper.channels.height && upper.channels.normal && !has_ov_normal;
+                    let need_ao_delta = upper.channels.height && upper.channels.ao;
+                    let prev_h = if need_normal_delta || need_ao_delta {
+                        Some(baked.height_map.clone())
+                    } else {
+                        None
+                    };
+
+                    let mat_h = clamp(upper.material.height, 0.0, 1.0);
+                    let mat_r = clamp(upper.material.roughness, 0.04, 1.0);
+                    let mat_m = clamp(upper.material.metallic, 0.0, 1.0);
+                    let mat_a = clamp(upper.material.ao, 0.0, 1.0);
+                    let mat_e = [
+                        upper.material.emission[0].max(0.0),
+                        upper.material.emission[1].max(0.0),
+                        upper.material.emission[2].max(0.0),
+                    ];
+                    if let Some(ov) = &upper.base_overrides {
+                        for i in 0..count {
+                            apply_paint_fill_pixel_with_overrides(
+                                &mut baked, &upper, ov, count, i, upper_op, mat_h, mat_r, mat_m,
+                                mat_a, mat_e, true, true,
+                            );
+                        }
+                    } else {
+                        for i in 0..count {
+                            apply_paint_fill_pixel(
+                                &mut baked, &upper, i, upper_op, mat_h, mat_r, mat_m, mat_a,
+                                mat_e,
+                            );
+                        }
+                    }
+                    if let Some(prev) = prev_h {
+                        let mut delta_h = vec![0.0f32; count];
+                        for i in 0..count {
+                            delta_h[i] = baked.height_map[i] - prev[i];
+                        }
+                        apply_paint_fill_delta_normal_and_ao(
+                            &mut baked,
+                            &delta_h,
+                            w,
+                            h,
+                            params,
+                            options,
+                            need_normal_delta,
+                            need_ao_delta,
+                        );
+                    }
+                    Some(baked)
+                } else {
+                    None
+                };
+
+                let lower = &mut self.layers[index - 1];
+                if lower.rgba.len() != expected_rgba {
+                    lower.rgba = fit_rgba_to_size(
+                        std::mem::take(&mut lower.rgba),
+                        w,
+                        h,
+                        ResizeFilter::Nearest,
+                    );
                 }
+
+                let lower_op = clamp(lower.opacity, 0.0, 1.0);
+                let lower_has_alpha_lt_255 = lower.rgba.chunks_exact(4).any(|px| px[3] < 255);
+                let lower_partial_alpha = need_pbr_merge && lower_has_alpha_lt_255;
+                let lower_needs_diffuse_bake = !lower.visible
+                    || !lower.channels.diffuse
+                    || lower_op < 1.0
+                    || lower.mask.is_some()
+                    || lower.blend_mode != BlendMode::Normal
+                    || (upper.blend_mode != BlendMode::Normal && lower_has_alpha_lt_255);
+
+                if upper.channels.diffuse && !need_pbr_merge {
+                    if lower_needs_diffuse_bake {
+                        let lower_vis = if lower.visible && lower.channels.diffuse {
+                            lower_op
+                        } else {
+                            0.0
+                        };
+                        let bake_mode = lower.blend_mode;
+                        for i in 0..count {
+                            let p = i * 4;
+                            let mask_w = lower
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let eff_a =
+                                (lower.rgba[p + 3] as f32 / 255.0) * lower_vis * mask_w;
+                            if bake_mode != BlendMode::Normal
+                                || upper.blend_mode != BlendMode::Normal
+                            {
+                                for c in 0..3 {
+                                    lower.rgba[p + c] =
+                                        blend_u8(0, lower.rgba[p + c], bake_mode, eff_a);
+                                }
+                                lower.rgba[p + 3] = 255;
+                            } else {
+                                lower.rgba[p + 3] =
+                                    (clamp(eff_a, 0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        }
+                        lower.visible = true;
+                        lower.opacity = 1.0;
+                        lower.mask = None;
+                        lower.blend_mode = BlendMode::Normal;
+                        lower.channels.diffuse = true;
+                    }
+
+                    for i in 0..count {
+                        let p = i * 4;
+                        let mask_w = upper
+                            .mask
+                            .as_ref()
+                            .and_then(|m| m.get(i).copied())
+                            .map(|v| v as f32 / 255.0)
+                            .unwrap_or(1.0);
+                        let src = if upper.kind == LayerKind::Fill {
+                            upper.material.color
+                        } else if p + 3 < upper.rgba.len() {
+                            [
+                                upper.rgba[p],
+                                upper.rgba[p + 1],
+                                upper.rgba[p + 2],
+                                upper.rgba[p + 3],
+                            ]
+                        } else {
+                            [0, 0, 0, 0]
+                        };
+                        let w_eff = upper_op * mask_w * (src[3] as f32 / 255.0);
+                        if w_eff <= 0.0 {
+                            continue;
+                        }
+
+                        let dst_a = lower.rgba[p + 3] as f32 / 255.0;
+                        let out_a = w_eff + dst_a * (1.0 - w_eff);
+                        if out_a > 1e-6 {
+                            for c in 0..3 {
+                                let d = lower.rgba[p + c] as f32 / 255.0;
+                                let s = src[c] as f32 / 255.0;
+                                let blended = blend_scalar(d, s, upper.blend_mode, 1.0);
+                                let out_c = (d * dst_a * (1.0 - w_eff)
+                                    + s * (1.0 - dst_a) * w_eff
+                                    + blended * dst_a * w_eff)
+                                    / out_a;
+                                lower.rgba[p + c] =
+                                    (clamp(out_c, 0.0, 1.0) * 255.0).round() as u8;
+                            }
+                            lower.rgba[p + 3] = (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    }
+                } else if let Some(baked) = baked_pbr.take() {
+                    let old_ov = lower.base_overrides.take().unwrap_or_default();
+                    let need_full_alpha_bake = !lower.visible
+                        || !lower.channels.diffuse
+                        || lower_op < 1.0
+                        || lower.mask.is_some()
+                        || lower.blend_mode != BlendMode::Normal
+                        || lower_partial_alpha;
+
+                    if upper.channels.diffuse && !need_full_alpha_bake {
+                        for i in 0..count {
+                            let p = i * 4;
+                            let mask_w = upper
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let src = if upper.kind == LayerKind::Fill {
+                                upper.material.color
+                            } else if p + 3 < upper.rgba.len() {
+                                [
+                                    upper.rgba[p],
+                                    upper.rgba[p + 1],
+                                    upper.rgba[p + 2],
+                                    upper.rgba[p + 3],
+                                ]
+                            } else {
+                                [0, 0, 0, 0]
+                            };
+                            let w_eff = upper_op * mask_w * (src[3] as f32 / 255.0);
+                            if w_eff <= 0.0 {
+                                continue;
+                            }
+                            let dst_a = lower.rgba[p + 3] as f32 / 255.0;
+                            let out_a = w_eff + dst_a * (1.0 - w_eff);
+                            if out_a > 1e-6 {
+                                for c in 0..3 {
+                                    let d = lower.rgba[p + c] as f32 / 255.0;
+                                    let s = src[c] as f32 / 255.0;
+                                    let blended = blend_scalar(d, s, upper.blend_mode, 1.0);
+                                    let out_c = (d * dst_a * (1.0 - w_eff)
+                                        + s * (1.0 - dst_a) * w_eff
+                                        + blended * dst_a * w_eff)
+                                        / out_a;
+                                    lower.rgba[p + c] =
+                                        (clamp(out_c, 0.0, 1.0) * 255.0).round() as u8;
+                                }
+                                lower.rgba[p + 3] =
+                                    (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        }
+                    } else if need_full_alpha_bake {
+                        if lower.channels.diffuse || upper.channels.diffuse {
+                            lower.rgba = baked.diffuse.clone();
+                        } else {
+                            for px in lower.rgba.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                        }
+                        lower.visible = true;
+                        lower.opacity = 1.0;
+                        lower.mask = None;
+                        lower.blend_mode = BlendMode::Normal;
+                    } else {
+                        // !upper.channels.diffuse && !need_full_alpha_bake:
+                        // ensure pixels touched by upper have non-zero alpha on Base so overrides apply
+                        for i in 0..count {
+                            let p = i * 4;
+                            if lower.rgba[p + 3] == 0 {
+                                let mask_w = upper
+                                    .mask
+                                    .as_ref()
+                                    .and_then(|m| m.get(i).copied())
+                                    .map(|v| v as f32 / 255.0)
+                                    .unwrap_or(1.0);
+                                let src_a = if upper.kind == LayerKind::Fill {
+                                    upper.material.color[3]
+                                } else if p + 3 < upper.rgba.len() {
+                                    upper.rgba[p + 3]
+                                } else {
+                                    0
+                                };
+                                if upper_op * mask_w * (src_a as f32 / 255.0) > 0.0 {
+                                    lower.rgba[p + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+
+                    let rgba_changed = upper.channels.diffuse || need_full_alpha_bake;
+                    let mut new_ov = BaseChannelOverrides::default();
+                    if upper.channels.height
+                        || old_ov.height.is_some()
+                        || (rgba_changed && lower.channels.height)
+                    {
+                        new_ov.height = Some(encode_height_r16_le(&baked.height_map));
+                    }
+                    if old_ov.normal.is_some()
+                        || upper.channels.normal
+                        || upper.channels.height
+                        || (rgba_changed && lower.channels.normal)
+                    {
+                        new_ov.normal = Some(encode_normal_rgba8(&baked.normal));
+                    }
+                    if old_ov.orm.is_some()
+                        || upper.channels.ao
+                        || upper.channels.roughness
+                        || upper.channels.metallic
+                        || (rgba_changed
+                            && (lower.channels.ao
+                                || lower.channels.roughness
+                                || lower.channels.metallic))
+                    {
+                        new_ov.orm = Some(encode_orm_rgba8(
+                            &baked.ao,
+                            &baked.roughness,
+                            &baked.metallic,
+                        ));
+                    }
+                    if old_ov.emission.is_some()
+                        || upper.channels.emission
+                        || (rgba_changed && lower.channels.emission)
+                    {
+                        new_ov.emission = Some(encode_emission_rgba8(&baked.emission));
+                    }
+                    lower.base_overrides = if new_ov.is_empty() {
+                        None
+                    } else {
+                        Some(new_ov)
+                    };
+                    lower.channels.diffuse |= upper.channels.diffuse;
+                    lower.channels.height |= upper.channels.height;
+                    lower.channels.normal |= upper.channels.normal;
+                    lower.channels.roughness |= upper.channels.roughness;
+                    lower.channels.metallic |= upper.channels.metallic;
+                    lower.channels.ao |= upper.channels.ao;
+                    lower.channels.emission |= upper.channels.emission;
+                }
+                notify_layer_mutated(lower);
+            } else {
+                // lower_kind == LayerKind::Paint
+                let lower_snap = self.layers[index - 1].clone();
+                let lower = &mut self.layers[index - 1];
+                if lower.rgba.len() != expected_rgba {
+                    lower.rgba = fit_rgba_to_size(
+                        std::mem::take(&mut lower.rgba),
+                        w,
+                        h,
+                        ResizeFilter::Nearest,
+                    );
+                }
+                let lower_op = clamp(lower_snap.opacity, 0.0, 1.0);
+                let lower_vis = if lower_snap.visible { lower_op } else { 0.0 };
+
+                if !need_pbr_merge {
+                    // Pure diffuse Paint + Paint/Fill fast path
+                    let lower_needs_bake = !lower_snap.visible
+                        || !lower_snap.channels.diffuse
+                        || lower_op < 1.0
+                        || lower_snap.mask.is_some();
+                    if lower_needs_bake {
+                        let vis_d = if lower_snap.visible && lower_snap.channels.diffuse {
+                            lower_op
+                        } else {
+                            0.0
+                        };
+                        for i in 0..count {
+                            let p = i * 4;
+                            let mask_w = lower_snap
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let eff_a = (lower.rgba[p + 3] as f32 / 255.0) * vis_d * mask_w;
+                            lower.rgba[p + 3] = (clamp(eff_a, 0.0, 1.0) * 255.0).round() as u8;
+                        }
+                        lower.visible = true;
+                        lower.opacity = 1.0;
+                        lower.mask = None;
+                        lower.channels.diffuse = true;
+                    }
+                    for i in 0..count {
+                        let p = i * 4;
+                        let mask_w = upper
+                            .mask
+                            .as_ref()
+                            .and_then(|m| m.get(i).copied())
+                            .map(|v| v as f32 / 255.0)
+                            .unwrap_or(1.0);
+                        let src = if upper.kind == LayerKind::Fill {
+                            upper.material.color
+                        } else if p + 3 < upper.rgba.len() {
+                            [
+                                upper.rgba[p],
+                                upper.rgba[p + 1],
+                                upper.rgba[p + 2],
+                                upper.rgba[p + 3],
+                            ]
+                        } else {
+                            [0, 0, 0, 0]
+                        };
+                        let w_eff = upper_op * mask_w * (src[3] as f32 / 255.0);
+                        if w_eff <= 0.0 {
+                            continue;
+                        }
+                        let dst_a = lower.rgba[p + 3] as f32 / 255.0;
+                        let out_a = w_eff + dst_a * (1.0 - w_eff);
+                        if out_a > 1e-6 {
+                            for c in 0..3 {
+                                let d = lower.rgba[p + c] as f32 / 255.0;
+                                let s = src[c] as f32 / 255.0;
+                                let blended = blend_scalar(d, s, upper.blend_mode, 1.0);
+                                let out_c = (d * dst_a * (1.0 - w_eff)
+                                    + s * (1.0 - dst_a) * w_eff
+                                    + blended * dst_a * w_eff)
+                                    / out_a;
+                                lower.rgba[p + c] =
+                                    (clamp(out_c, 0.0, 1.0) * 255.0).round() as u8;
+                            }
+                            lower.rgba[p + 3] = (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    }
+                } else {
+                    // Full per-pixel PBR material + base_overrides merge into Paint
+                    let lower_ov = lower_snap.base_overrides.as_ref();
+                    let upper_ov = upper.base_overrides.as_ref();
+
+                    let need_height = lower_snap.channels.height
+                        || upper.channels.height
+                        || lower_ov.is_some_and(|o| o.height.is_some())
+                        || upper_ov.is_some_and(|o| o.height.is_some());
+                    let need_orm = lower_snap.channels.ao
+                        || lower_snap.channels.roughness
+                        || lower_snap.channels.metallic
+                        || upper.channels.ao
+                        || upper.channels.roughness
+                        || upper.channels.metallic
+                        || lower_ov.is_some_and(|o| o.orm.is_some())
+                        || upper_ov.is_some_and(|o| o.orm.is_some());
+                    let need_emission = lower_snap.channels.emission
+                        || upper.channels.emission
+                        || lower_ov.is_some_and(|o| o.emission.is_some())
+                        || upper_ov.is_some_and(|o| o.emission.is_some());
+                    let lower_has_ov_normal = lower_ov
+                        .is_some_and(|o| o.normal.as_ref().is_some_and(|b| b.len() >= count * 4));
+                    let upper_has_ov_normal = upper_ov
+                        .is_some_and(|o| o.normal.as_ref().is_some_and(|b| b.len() >= count * 4));
+                    let need_normal_ov = lower_has_ov_normal || upper_has_ov_normal;
+
+                    let mut h_vals = need_height.then(|| vec![0.5f32; count]);
+                    let mut ao_vals = need_orm.then(|| vec![1.0f32; count]);
+                    let mut rough_vals = need_orm.then(|| vec![0.5f32; count]);
+                    let mut metal_vals = need_orm.then(|| vec![0.0f32; count]);
+                    let mut em_vals = need_emission.then(|| vec![[0.0f32; 3]; count]);
+                    let mut nrm_vals = need_normal_ov.then(|| vec![[0.0f32, 0.0, 1.0]; count]);
+
+                    let l_h_def = clamp(lower_snap.material.height, 0.0, 1.0);
+                    let l_r_def = clamp(lower_snap.material.roughness, 0.04, 1.0);
+                    let l_m_def = clamp(lower_snap.material.metallic, 0.0, 1.0);
+                    let l_a_def = clamp(lower_snap.material.ao, 0.0, 1.0);
+                    let l_e_def = [
+                        lower_snap.material.emission[0].max(0.0),
+                        lower_snap.material.emission[1].max(0.0),
+                        lower_snap.material.emission[2].max(0.0),
+                    ];
+                    let u_h_def = clamp(upper.material.height, 0.0, 1.0);
+                    let u_r_def = clamp(upper.material.roughness, 0.04, 1.0);
+                    let u_m_def = clamp(upper.material.metallic, 0.0, 1.0);
+                    let u_a_def = clamp(upper.material.ao, 0.0, 1.0);
+                    let u_e_def = [
+                        upper.material.emission[0].max(0.0),
+                        upper.material.emission[1].max(0.0),
+                        upper.material.emission[2].max(0.0),
+                    ];
+
+                    let merge_ch = |d: f32,
+                                    s: f32,
+                                    neutral: f32,
+                                    l_en: bool,
+                                    u_en: bool,
+                                    wl: f32,
+                                    wu: f32,
+                                    out_a: f32,
+                                    mode: BlendMode|
+                     -> f32 {
+                        if l_en && u_en {
+                            if out_a > 1e-6 {
+                                let bl = blend_scalar(d, s, mode, 1.0);
+                                (d * wl * (1.0 - wu) + s * (1.0 - wl) * wu + bl * wl * wu)
+                                    / out_a
+                            } else {
+                                d
+                            }
+                        } else if u_en {
+                            s
+                        } else if l_en {
+                            d
+                        } else {
+                            neutral
+                        }
+                    };
+
+                    let pixel_weights = |i: usize, lower_rgba: &[u8]| -> (f32, f32, [u8; 4]) {
+                        let p = i * 4;
+                        let wl = if lower_snap.channels.any_enabled() {
+                            let l_mask_w = lower_snap
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let l_rgba_a = lower_rgba[p + 3] as f32 / 255.0;
+                            lower_vis * l_mask_w * l_rgba_a
+                        } else {
+                            0.0
+                        };
+                        let u_mask_w = upper
+                            .mask
+                            .as_ref()
+                            .and_then(|m| m.get(i).copied())
+                            .map(|v| v as f32 / 255.0)
+                            .unwrap_or(1.0);
+                        let u_src = if upper.kind == LayerKind::Fill {
+                            upper.material.color
+                        } else if p + 3 < upper.rgba.len() {
+                            [
+                                upper.rgba[p],
+                                upper.rgba[p + 1],
+                                upper.rgba[p + 2],
+                                upper.rgba[p + 3],
+                            ]
+                        } else {
+                            [0, 0, 0, 0]
+                        };
+                        let wu = upper_op * u_mask_w * (u_src[3] as f32 / 255.0);
+                        (wl, wu, u_src)
+                    };
+
+                    let need_lower_delta_n = need_normal_ov
+                        && !lower_has_ov_normal
+                        && lower_snap.channels.height
+                        && lower_snap.channels.normal;
+                    let need_upper_delta_n = need_normal_ov
+                        && !upper_has_ov_normal
+                        && upper.channels.height
+                        && upper.channels.normal;
+
+                    let (delta_n_l, delta_n_u) = if need_lower_delta_n || need_upper_delta_n {
+                        let mut dh_l = need_lower_delta_n.then(|| vec![0.0f32; count]);
+                        let mut dh_u = need_upper_delta_n.then(|| vec![0.0f32; count]);
+                        for i in 0..count {
+                            let (wl, wu, _) = pixel_weights(i, &lower.rgba);
+                            let d_h = lower_ov
+                                .and_then(|o| o.height.as_ref())
+                                .and_then(|b| decode_height_override_pixel(b, count, i))
+                                .unwrap_or(l_h_def);
+                            let h_after_l = if lower_snap.channels.height && wl > 0.0 {
+                                clamp(blend_scalar(0.5, d_h, lower_snap.blend_mode, wl), 0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            if let Some(ref mut v) = dh_l {
+                                v[i] = h_after_l - 0.5;
+                            }
+                            if let Some(ref mut v) = dh_u {
+                                let s_h = upper_ov
+                                    .and_then(|o| o.height.as_ref())
+                                    .and_then(|b| decode_height_override_pixel(b, count, i))
+                                    .unwrap_or(u_h_def);
+                                let h_after_u = if upper.channels.height && wu > 0.0 {
+                                    clamp(
+                                        blend_scalar(h_after_l, s_h, upper.blend_mode, wu),
+                                        0.0,
+                                        1.0,
+                                    )
+                                } else {
+                                    h_after_l
+                                };
+                                v[i] = h_after_u - h_after_l;
+                            }
+                        }
+                        (
+                            dh_l.map(|d| compute_delta_normal_xy(&d, w, h, params, options)),
+                            dh_u.map(|d| compute_delta_normal_xy(&d, w, h, params, options)),
+                        )
+                    } else {
+                        (None, None)
+                    };
+
+                    for i in 0..count {
+                        let p = i * 4;
+                        let (wl, wu, u_src) = pixel_weights(i, &lower.rgba);
+                        let out_a = wu + wl * (1.0 - wu);
+
+                        if upper.channels.diffuse {
+                            if wu > 0.0 && out_a > 1e-6 {
+                                let dl = if lower_snap.channels.diffuse { wl } else { 0.0 };
+                                let eff_out_a = wu + dl * (1.0 - wu);
+                                if eff_out_a > 1e-6 {
+                                    for c in 0..3 {
+                                        let d = lower.rgba[p + c] as f32 / 255.0;
+                                        let s = u_src[c] as f32 / 255.0;
+                                        let bl = blend_scalar(d, s, upper.blend_mode, 1.0);
+                                        let out_c = (d * dl * (1.0 - wu)
+                                            + s * (1.0 - dl) * wu
+                                            + bl * dl * wu)
+                                            / eff_out_a;
+                                        lower.rgba[p + c] =
+                                            (clamp(out_c, 0.0, 1.0) * 255.0).round() as u8;
+                                    }
+                                }
+                                lower.rgba[p + 3] =
+                                    (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                            } else {
+                                lower.rgba[p + 3] = (clamp(wl, 0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        } else if !lower_snap.channels.diffuse {
+                            lower.rgba[p + 3] = (clamp(out_a, 0.0, 1.0) * 255.0).round() as u8;
+                        } else {
+                            lower.rgba[p + 3] = (clamp(wl, 0.0, 1.0) * 255.0).round() as u8;
+                        }
+
+                        if let Some(ref mut hv) = h_vals {
+                            let d = lower_ov
+                                .and_then(|o| o.height.as_ref())
+                                .and_then(|b| decode_height_override_pixel(b, count, i))
+                                .unwrap_or(l_h_def);
+                            let s = upper_ov
+                                .and_then(|o| o.height.as_ref())
+                                .and_then(|b| decode_height_override_pixel(b, count, i))
+                                .unwrap_or(u_h_def);
+                            hv[i] = clamp(
+                                merge_ch(
+                                    d,
+                                    s,
+                                    0.5,
+                                    lower_snap.channels.height && wl > 0.0,
+                                    upper.channels.height && wu > 0.0,
+                                    wl,
+                                    wu,
+                                    out_a,
+                                    upper.blend_mode,
+                                ),
+                                0.0,
+                                1.0,
+                            );
+                        }
+                        if need_orm {
+                            let (da, dr, dm) = lower_ov
+                                .and_then(|o| o.orm.as_ref())
+                                .filter(|b| p + 2 < b.len())
+                                .map(|b| {
+                                    (
+                                        clamp(b[p] as f32 / 255.0, 0.0, 1.0),
+                                        clamp(b[p + 1] as f32 / 255.0, 0.04, 1.0),
+                                        clamp(b[p + 2] as f32 / 255.0, 0.0, 1.0),
+                                    )
+                                })
+                                .unwrap_or((l_a_def, l_r_def, l_m_def));
+                            let (sa, sr, sm) = upper_ov
+                                .and_then(|o| o.orm.as_ref())
+                                .filter(|b| p + 2 < b.len())
+                                .map(|b| {
+                                    (
+                                        clamp(b[p] as f32 / 255.0, 0.0, 1.0),
+                                        clamp(b[p + 1] as f32 / 255.0, 0.04, 1.0),
+                                        clamp(b[p + 2] as f32 / 255.0, 0.0, 1.0),
+                                    )
+                                })
+                                .unwrap_or((u_a_def, u_r_def, u_m_def));
+                            if let Some(ref mut av) = ao_vals {
+                                av[i] = clamp(
+                                    merge_ch(
+                                        da,
+                                        sa,
+                                        1.0,
+                                        lower_snap.channels.ao && wl > 0.0,
+                                        upper.channels.ao && wu > 0.0,
+                                        wl,
+                                        wu,
+                                        out_a,
+                                        upper.blend_mode,
+                                    ),
+                                    0.0,
+                                    1.0,
+                                );
+                            }
+                            if let Some(ref mut rv) = rough_vals {
+                                rv[i] = clamp(
+                                    merge_ch(
+                                        dr,
+                                        sr,
+                                        0.5,
+                                        lower_snap.channels.roughness && wl > 0.0,
+                                        upper.channels.roughness && wu > 0.0,
+                                        wl,
+                                        wu,
+                                        out_a,
+                                        upper.blend_mode,
+                                    ),
+                                    0.04,
+                                    1.0,
+                                );
+                            }
+                            if let Some(ref mut mv) = metal_vals {
+                                mv[i] = clamp(
+                                    merge_ch(
+                                        dm,
+                                        sm,
+                                        0.0,
+                                        lower_snap.channels.metallic && wl > 0.0,
+                                        upper.channels.metallic && wu > 0.0,
+                                        wl,
+                                        wu,
+                                        out_a,
+                                        upper.blend_mode,
+                                    ),
+                                    0.0,
+                                    1.0,
+                                );
+                            }
+                        }
+                        if let Some(ref mut ev) = em_vals {
+                            let de = lower_ov
+                                .and_then(|o| o.emission.as_ref())
+                                .filter(|b| p + 2 < b.len())
+                                .map(|b| {
+                                    [
+                                        b[p] as f32 / 255.0,
+                                        b[p + 1] as f32 / 255.0,
+                                        b[p + 2] as f32 / 255.0,
+                                    ]
+                                })
+                                .unwrap_or(l_e_def);
+                            let se = upper_ov
+                                .and_then(|o| o.emission.as_ref())
+                                .filter(|b| p + 2 < b.len())
+                                .map(|b| {
+                                    [
+                                        b[p] as f32 / 255.0,
+                                        b[p + 1] as f32 / 255.0,
+                                        b[p + 2] as f32 / 255.0,
+                                    ]
+                                })
+                                .unwrap_or(u_e_def);
+                            for c in 0..3 {
+                                ev[i][c] = merge_ch(
+                                    de[c],
+                                    se[c],
+                                    0.0,
+                                    lower_snap.channels.emission && wl > 0.0,
+                                    upper.channels.emission && wu > 0.0,
+                                    wl,
+                                    wu,
+                                    out_a,
+                                    upper.blend_mode,
+                                )
+                                .max(0.0);
+                            }
+                        }
+                        if let Some(ref mut nv) = nrm_vals {
+                            let dn = if lower_has_ov_normal {
+                                lower_ov
+                                    .and_then(|o| o.normal.as_ref())
+                                    .filter(|b| p + 2 < b.len())
+                                    .map(|b| {
+                                        normalize3([
+                                            b[p] as f32 / 255.0 * 2.0 - 1.0,
+                                            b[p + 1] as f32 / 255.0 * 2.0 - 1.0,
+                                            b[p + 2] as f32 / 255.0 * 2.0 - 1.0,
+                                        ])
+                                    })
+                                    .unwrap_or([0.0, 0.0, 1.0])
+                            } else {
+                                [0.0, 0.0, 1.0]
+                            };
+                            let sn = if upper_has_ov_normal {
+                                upper_ov
+                                    .and_then(|o| o.normal.as_ref())
+                                    .filter(|b| p + 2 < b.len())
+                                    .map(|b| {
+                                        normalize3([
+                                            b[p] as f32 / 255.0 * 2.0 - 1.0,
+                                            b[p + 1] as f32 / 255.0 * 2.0 - 1.0,
+                                            b[p + 2] as f32 / 255.0 * 2.0 - 1.0,
+                                        ])
+                                    })
+                                    .unwrap_or([0.0, 0.0, 1.0])
+                            } else {
+                                [0.0, 0.0, 1.0]
+                            };
+
+                            if lower_has_ov_normal
+                                && upper_has_ov_normal
+                                && lower_snap.channels.normal
+                                && upper.channels.normal
+                            {
+                                if wu > 0.0 && wl > 0.0 && out_a > 1e-6 {
+                                    let t = wu / out_a;
+                                    nv[i] = normalize3([
+                                        lerp(dn[0], sn[0], t),
+                                        lerp(dn[1], sn[1], t),
+                                        lerp(dn[2], sn[2], t),
+                                    ]);
+                                } else if wu > 0.0 {
+                                    nv[i] = sn;
+                                } else {
+                                    nv[i] = dn;
+                                }
+                            } else {
+                                let n1 = if lower_has_ov_normal {
+                                    if lower_snap.channels.normal && wl > 0.0 {
+                                        normalize3([
+                                            lerp(0.0, dn[0], wl),
+                                            lerp(0.0, dn[1], wl),
+                                            lerp(1.0, dn[2], wl),
+                                        ])
+                                    } else {
+                                        [0.0, 0.0, 1.0]
+                                    }
+                                } else if let Some(ref dnl) = delta_n_l {
+                                    let [nx, ny] = dnl[i];
+                                    if nx.abs() > 1e-6 || ny.abs() > 1e-6 {
+                                        normalize3([nx, ny, 1.0])
+                                    } else {
+                                        [0.0, 0.0, 1.0]
+                                    }
+                                } else {
+                                    [0.0, 0.0, 1.0]
+                                };
+
+                                let target_n = if upper_has_ov_normal {
+                                    if upper.channels.normal && wu > 0.0 {
+                                        normalize3([
+                                            lerp(n1[0], sn[0], wu),
+                                            lerp(n1[1], sn[1], wu),
+                                            lerp(n1[2], sn[2], wu),
+                                        ])
+                                    } else {
+                                        n1
+                                    }
+                                } else if let Some(ref dnu) = delta_n_u {
+                                    let [nx, ny] = dnu[i];
+                                    if nx.abs() > 1e-6 || ny.abs() > 1e-6 {
+                                        normalize3([n1[0] + nx, n1[1] + ny, n1[2]])
+                                    } else {
+                                        n1
+                                    }
+                                } else {
+                                    n1
+                                };
+
+                                nv[i] = solve_normal_for_alpha(target_n, out_a);
+                            }
+                        }
+                    }
+
+                    lower.visible = true;
+                    lower.opacity = 1.0;
+                    lower.mask = None;
+                    lower.channels.diffuse |= upper.channels.diffuse;
+                    lower.channels.height |= upper.channels.height;
+                    lower.channels.normal |= upper.channels.normal;
+                    lower.channels.roughness |= upper.channels.roughness;
+                    lower.channels.metallic |= upper.channels.metallic;
+                    lower.channels.ao |= upper.channels.ao;
+                    lower.channels.emission |= upper.channels.emission;
+
+                    let mut new_ov = BaseChannelOverrides::default();
+                    if let Some(hv) = h_vals {
+                        new_ov.height = Some(encode_height_r16_le(&hv));
+                    }
+                    if let (Some(av), Some(rv), Some(mv)) = (ao_vals, rough_vals, metal_vals) {
+                        new_ov.orm = Some(encode_orm_rgba8(&av, &rv, &mv));
+                    }
+                    if let Some(ev) = em_vals {
+                        new_ov.emission = Some(encode_emission_rgba8(&ev));
+                    }
+                    if let Some(nv) = nrm_vals {
+                        new_ov.normal = Some(encode_normal_rgba8(&nv));
+                    }
+                    lower.base_overrides = if new_ov.is_empty() {
+                        None
+                    } else {
+                        Some(new_ov)
+                    };
+                }
+                notify_layer_mutated(lower);
             }
-            notify_layer_mutated(lower);
         }
 
         self.layers.remove(index);
@@ -1539,7 +3120,7 @@ impl LayerStack {
             }
             if let Some(ov) = &mut layer.base_overrides {
                 if let Some(buf) = &mut ov.height {
-                    *buf = resize_rgba(buf, src_w, src_h, dw, dh, filter, true);
+                    *buf = resize_height_override(buf, src_w, src_h, dw, dh, filter);
                 }
                 if let Some(buf) = &mut ov.normal {
                     *buf = resize_rgba(buf, src_w, src_h, dw, dh, filter, true);
@@ -1562,6 +3143,9 @@ impl LayerStack {
         let Some(layer) = self.layers.get(self.selected_index) else {
             return false;
         };
+        if layer.locked {
+            return false;
+        }
         if tool == BrushTool::Eyedropper || tool == BrushTool::SelectRect {
             return false;
         }
@@ -1578,10 +3162,14 @@ impl LayerStack {
         if self.width == 0 || self.height == 0 || self.layers.is_empty() {
             return false;
         }
+        if self.layers.iter().any(|l| l.locked) {
+            return false;
+        }
         let w = self.width;
         let h = self.height;
         let count = (w as usize).saturating_mul(h as usize);
         let expected_rgba = count.saturating_mul(4);
+        let expected_r16 = count.saturating_mul(2);
         let eff_dx = (dx as i64).rem_euclid(w as i64);
         let eff_dy = (dy as i64).rem_euclid(h as i64);
         if eff_dx == 0 && eff_dy == 0 {
@@ -1613,7 +3201,10 @@ impl LayerStack {
             }
             if let Some(ov) = &mut layer.base_overrides {
                 if let Some(buf) = &mut ov.height {
-                    if buf.len() == expected_rgba {
+                    if buf.len() == expected_r16 {
+                        *buf = shift_pixel_buffer(buf, w, h, 2, dx, dy);
+                        layer_mutated = true;
+                    } else if buf.len() == expected_rgba {
                         *buf = shift_pixel_buffer(buf, w, h, 4, dx, dy);
                         layer_mutated = true;
                     }
@@ -3251,7 +4842,7 @@ impl LayerStack {
         mut on_dirty_span: F,
     ) -> Option<[u32; 4]> {
         let layer = self.layers.get_mut(self.selected_index)?;
-        if layer.kind != LayerKind::Paint || self.width == 0 || self.height == 0 {
+        if layer.locked || layer.kind != LayerKind::Paint || self.width == 0 || self.height == 0 {
             return None;
         }
 
@@ -3594,7 +5185,13 @@ impl LayerStack {
                     }
                 }
                 LayerKind::Fill | LayerKind::Paint => {
-                    let prev_height = if layer.channels.height && layer.channels.normal {
+                    let has_ov_normal = layer.base_overrides.as_ref().is_some_and(|ov| {
+                        ov.normal.as_ref().is_some_and(|b| b.len() >= count * 4)
+                    });
+                    let need_normal_delta =
+                        layer.channels.height && layer.channels.normal && !has_ov_normal;
+                    let need_ao_delta = layer.channels.height && layer.channels.ao;
+                    let prev_height = if need_normal_delta || need_ao_delta {
                         Some(out.height_map.clone())
                     } else {
                         None
@@ -3610,10 +5207,19 @@ impl LayerStack {
                         layer.material.emission[2].max(0.0),
                     ];
 
-                    for i in 0..count {
-                        apply_paint_fill_pixel(
-                            out, layer, i, base_op, mat_h, mat_r, mat_m, mat_a, mat_e,
-                        );
+                    if let Some(ov) = &layer.base_overrides {
+                        for i in 0..count {
+                            apply_paint_fill_pixel_with_overrides(
+                                out, layer, ov, count, i, base_op, mat_h, mat_r, mat_m, mat_a,
+                                mat_e, true, true,
+                            );
+                        }
+                    } else {
+                        for i in 0..count {
+                            apply_paint_fill_pixel(
+                                out, layer, i, base_op, mat_h, mat_r, mat_m, mat_a, mat_e,
+                            );
+                        }
                     }
 
                     if let Some(prev_h) = prev_height {
@@ -3621,91 +5227,168 @@ impl LayerStack {
                         for i in 0..count {
                             delta_h[i] = out.height_map[i] - prev_h[i];
                         }
-                        let (k_side, k_center, div) = match params.normal_kernel {
-                            NormalKernel::Sobel => (1.0f32, 2.0f32, 4.0f32),
-                            NormalKernel::Scharr => (3.0f32, 10.0f32, 16.0f32),
-                        };
-                        let flip_y = if params.normal_flip_y { -1.0f32 } else { 1.0f32 };
-                        let strength = params.normal_strength;
-                        let sample_d = |sx: i32, sy: i32| -> f32 {
-                            let (wx, wy) = if params.seamless {
-                                (sx.rem_euclid(w as i32), sy.rem_euclid(h as i32))
-                            } else {
-                                (sx.clamp(0, w as i32 - 1), sy.clamp(0, h as i32 - 1))
-                            };
-                            delta_h[(wy as usize) * (w as usize) + (wx as usize)]
-                        };
-                        for y in 0..h as i32 {
-                            for x in 0..w as i32 {
-                                let tl = sample_d(x - 1, y - 1);
-                                let t = sample_d(x, y - 1);
-                                let tr = sample_d(x + 1, y - 1);
-                                let l = sample_d(x - 1, y);
-                                let r = sample_d(x + 1, y);
-                                let bl = sample_d(x - 1, y + 1);
-                                let b = sample_d(x, y + 1);
-                                let br = sample_d(x + 1, y + 1);
-
-                                let dx = ((tr * k_side + r * k_center + br * k_side)
-                                    - (tl * k_side + l * k_center + bl * k_side))
-                                    / div;
-                                let dy = ((bl * k_side + b * k_center + br * k_side)
-                                    - (tl * k_side + t * k_center + tr * k_side))
-                                    / div;
-
-                                if dx.abs() > 1e-6 || dy.abs() > 1e-6 {
-                                    let idx = (y as usize) * (w as usize) + (x as usize);
-                                    let cur = out.normal[idx];
-                                    out.normal[idx] = normalize3([
-                                        cur[0] - dx * strength,
-                                        cur[1] - dy * strength * flip_y,
-                                        cur[2],
-                                    ]);
-                                }
-                            }
-                        }
+                        apply_paint_fill_delta_normal_and_ao(
+                            out,
+                            &delta_h,
+                            w,
+                            h,
+                            params,
+                            options,
+                            need_normal_delta,
+                            need_ao_delta,
+                        );
                     }
                 }
                 LayerKind::Filter => {
+                    if !layer.channels.any_enabled() {
+                        continue;
+                    }
                     let mut settings = layer.filter.clone().unwrap_or_default();
                     settings.sanitize_finite();
                     settings.target_size = None;
-                    let (filtered_diffuse, fw, fh) =
-                        apply_retro_filters(&out.diffuse, w, h, &settings);
-                    let fitted_diffuse =
+
+                    let ext_buf;
+                    let input_diffuse: &[u8] = if let Some(ref ext) = layer.extended_filters {
+                        if ext.is_active() {
+                            ext_buf = apply_extended_filters(
+                                &out.diffuse,
+                                w,
+                                h,
+                                ext,
+                                params.seamless,
+                            );
+                            &ext_buf
+                        } else {
+                            &out.diffuse
+                        }
+                    } else {
+                        &out.diffuse
+                    };
+
+                    let apply_fitted_retro = |s: &RetroFilterSettings| -> Vec<u8> {
+                        let (filtered_diffuse, fw, fh) =
+                            apply_retro_filters(input_diffuse, w, h, s);
                         if fw == w && fh == h && filtered_diffuse.len() == count * 4 {
                             filtered_diffuse
                         } else {
-                            resize_rgba(&filtered_diffuse, fw, fh, w, h, settings.resize_filter, true)
-                        };
-                    let derived = derive_pbr_maps_with_rules(
-                        &fitted_diffuse,
-                        w,
-                        h,
-                        params,
-                        options,
-                        &ChannelMask::all(),
-                        rules,
-                    );
-                    for i in 0..count {
-                        let mask_w = layer
-                            .mask
-                            .as_ref()
-                            .and_then(|m| m.get(i).copied())
-                            .map(|v| v as f32 / 255.0)
-                            .unwrap_or(1.0);
-                        let w_eff = base_op * mask_w;
-                        if w_eff <= 0.0 {
-                            continue;
+                            resize_rgba(&filtered_diffuse, fw, fh, w, h, s.resize_filter, true)
                         }
-                        blend_pbr_pixel(
-                            out,
-                            &derived,
-                            i,
-                            &layer.channels,
-                            layer.blend_mode,
-                            w_eff,
-                        );
+                    };
+
+                    let need_pbr_derive = layer.channels.height
+                        || layer.channels.normal
+                        || layer.channels.roughness
+                        || layer.channels.metallic
+                        || layer.channels.ao
+                        || layer.channels.emission;
+
+                    if !need_pbr_derive {
+                        let fitted_diffuse = if settings.dither_enabled
+                            && !settings.dither_channels.diffuse
+                        {
+                            let mut base_settings = settings.clone();
+                            base_settings.dither_enabled = false;
+                            apply_fitted_retro(&base_settings)
+                        } else {
+                            apply_fitted_retro(&settings)
+                        };
+                        for i in 0..count {
+                            let mask_w = layer
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let w_eff = base_op * mask_w;
+                            if w_eff <= 0.0 {
+                                continue;
+                            }
+                            let p = i * 4;
+                            out.diffuse[p] = blend_u8(
+                                out.diffuse[p],
+                                fitted_diffuse[p],
+                                layer.blend_mode,
+                                w_eff,
+                            );
+                            out.diffuse[p + 1] = blend_u8(
+                                out.diffuse[p + 1],
+                                fitted_diffuse[p + 1],
+                                layer.blend_mode,
+                                w_eff,
+                            );
+                            out.diffuse[p + 2] = blend_u8(
+                                out.diffuse[p + 2],
+                                fitted_diffuse[p + 2],
+                                layer.blend_mode,
+                                w_eff,
+                            );
+                            out.diffuse[p + 3] = 255;
+                        }
+                    } else {
+                        let derived = if settings.dither_enabled
+                            && settings.dither_channels != ChannelMask::all()
+                        {
+                            let mut base_settings = settings.clone();
+                            base_settings.dither_enabled = false;
+                            let base_diffuse = apply_fitted_retro(&base_settings);
+                            let mut base_derived = derive_pbr_maps_with_rules(
+                                &base_diffuse,
+                                w,
+                                h,
+                                params,
+                                options,
+                                &layer.channels,
+                                rules,
+                            );
+                            if settings.dither_channels.any_enabled() {
+                                let dithered_diffuse = apply_fitted_retro(&settings);
+                                let dithered_derived = derive_pbr_maps_with_rules(
+                                    &dithered_diffuse,
+                                    w,
+                                    h,
+                                    params,
+                                    options,
+                                    &layer.channels,
+                                    rules,
+                                );
+                                base_derived.copy_selected_channels_from(
+                                    &dithered_derived,
+                                    &settings.dither_channels,
+                                );
+                            }
+                            base_derived
+                        } else {
+                            let fitted_diffuse = apply_fitted_retro(&settings);
+                            derive_pbr_maps_with_rules(
+                                &fitted_diffuse,
+                                w,
+                                h,
+                                params,
+                                options,
+                                &layer.channels,
+                                rules,
+                            )
+                        };
+                        for i in 0..count {
+                            let mask_w = layer
+                                .mask
+                                .as_ref()
+                                .and_then(|m| m.get(i).copied())
+                                .map(|v| v as f32 / 255.0)
+                                .unwrap_or(1.0);
+                            let w_eff = base_op * mask_w;
+                            if w_eff <= 0.0 {
+                                continue;
+                            }
+                            blend_pbr_pixel(
+                                out,
+                                &derived,
+                                i,
+                                &layer.channels,
+                                layer.blend_mode,
+                                w_eff,
+                            );
+                        }
                     }
                 }
             }
@@ -3928,7 +5611,27 @@ impl LayerStack {
             return [0, 0, 0, 0];
         }
 
-        if has_upper_filter || !out_valid || !lower_hit || rw + 4 >= w || rh + 4 >= h {
+        let ao_rad = options.ao_radius.clamp(1, 8);
+        let detail_str = if options.normal_detail_strength.is_finite() {
+            options.normal_detail_strength.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        let detail_rad = options.normal_detail_radius.clamp(1, 4);
+        let ao_pow = if options.ao_power.is_finite() {
+            options.ao_power.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+
+        if has_upper_filter
+            || !out_valid
+            || !lower_hit
+            || rw + 4 >= w
+            || rh + 4 >= h
+            || ao_rad > 1
+            || (detail_str > 1e-6 && detail_rad > 1)
+        {
             self.composite_with_cache_with_rules_into(
                 params,
                 options,
@@ -3972,8 +5675,8 @@ impl LayerStack {
         let r2_w = (rw + 4) as usize;
         let r2_h = (rh + 4) as usize;
 
-        // Reset R2 pixels in `out` from `lower_maps`, EXCEPT `out.normal` which is only reset/updated
-        // on R1 (1px-expanded region) so the 2px halo ring R2\R1 keeps its existing normals.
+        // Reset R2 pixels in `out` from `lower_maps`, EXCEPT `out.normal` and `out.ao` which are
+        // only reset/updated on R1 (1px-expanded region) so R2\R1 keeps its existing normals & AO.
         for ly in 0..r2_h {
             let gy = y_base + ly as i64;
             if !params.seamless && (gy < 0 || gy >= h_i) {
@@ -3993,10 +5696,10 @@ impl LayerStack {
                 out.height_map[idx] = lower_maps.height_map[idx];
                 if in_r1_y && lx >= 1 && lx + 1 < r2_w {
                     out.normal[idx] = lower_maps.normal[idx];
+                    out.ao[idx] = lower_maps.ao[idx];
                 }
                 out.roughness[idx] = lower_maps.roughness[idx];
                 out.metallic[idx] = lower_maps.metallic[idx];
-                out.ao[idx] = lower_maps.ao[idx];
                 out.emission[idx] = lower_maps.emission[idx];
             }
         }
@@ -4004,10 +5707,7 @@ impl LayerStack {
         let mut prev_h_local = vec![0.0f32; r2_w * r2_h];
         let mut delta_h_local = vec![0.0f32; r2_w * r2_h];
 
-        let (k_side, k_center, div) = match params.normal_kernel {
-            NormalKernel::Sobel => (1.0f32, 2.0f32, 4.0f32),
-            NormalKernel::Scharr => (3.0f32, 10.0f32, 16.0f32),
-        };
+        let (k_side, k_center, div) = resolve_layer_normal_kernel(params, options);
         let flip_y = if params.normal_flip_y { -1.0f32 } else { 1.0f32 };
         let strength = params.normal_strength;
 
@@ -4061,6 +5761,7 @@ impl LayerStack {
                             let mut ch = layer.channels;
                             if !(in_r1_y && lx >= 1 && lx + 1 < r2_w) {
                                 ch.normal = false;
+                                ch.ao = false;
                             }
                             blend_pbr_pixel(
                                 out,
@@ -4074,8 +5775,14 @@ impl LayerStack {
                     }
                 }
                 LayerKind::Fill | LayerKind::Paint => {
-                    let need_normal_delta = layer.channels.height && layer.channels.normal;
-                    if need_normal_delta {
+                    let has_ov_normal = layer.base_overrides.as_ref().is_some_and(|ov| {
+                        ov.normal.as_ref().is_some_and(|b| b.len() >= count * 4)
+                    });
+                    let need_normal_delta =
+                        layer.channels.height && layer.channels.normal && !has_ov_normal;
+                    let need_ao_delta = layer.channels.height && layer.channels.ao;
+                    let need_height_delta = need_normal_delta || need_ao_delta;
+                    if need_height_delta {
                         for ly in 0..r2_h {
                             let gy = y_base + ly as i64;
                             let py = if params.seamless {
@@ -4105,26 +5812,53 @@ impl LayerStack {
                         layer.material.emission[2].max(0.0),
                     ];
 
-                    for ly in 0..r2_h {
-                        let gy = y_base + ly as i64;
-                        if !params.seamless && (gy < 0 || gy >= h_i) {
-                            continue;
-                        }
-                        let py = gy.rem_euclid(h_i) as usize;
-                        for lx in 0..r2_w {
-                            let gx = x_base + lx as i64;
-                            if !params.seamless && (gx < 0 || gx >= w_i) {
+                    if let Some(ov) = &layer.base_overrides {
+                        for ly in 0..r2_h {
+                            let gy = y_base + ly as i64;
+                            if !params.seamless && (gy < 0 || gy >= h_i) {
                                 continue;
                             }
-                            let px = gx.rem_euclid(w_i) as usize;
-                            let idx = py * w_u + px;
-                            apply_paint_fill_pixel(
-                                out, layer, idx, base_op, mat_h, mat_r, mat_m, mat_a, mat_e,
-                            );
+                            let py = gy.rem_euclid(h_i) as usize;
+                            let in_r1_y = ly >= 1 && ly + 1 < r2_h;
+                            for lx in 0..r2_w {
+                                let gx = x_base + lx as i64;
+                                if !params.seamless && (gx < 0 || gx >= w_i) {
+                                    continue;
+                                }
+                                let px = gx.rem_euclid(w_i) as usize;
+                                let idx = py * w_u + px;
+                                let in_r1 = in_r1_y && lx >= 1 && lx + 1 < r2_w;
+                                apply_paint_fill_pixel_with_overrides(
+                                    out, layer, ov, count, idx, base_op, mat_h, mat_r, mat_m,
+                                    mat_a, mat_e, in_r1, in_r1,
+                                );
+                            }
+                        }
+                    } else {
+                        for ly in 0..r2_h {
+                            let gy = y_base + ly as i64;
+                            if !params.seamless && (gy < 0 || gy >= h_i) {
+                                continue;
+                            }
+                            let py = gy.rem_euclid(h_i) as usize;
+                            let in_r1_y = ly >= 1 && ly + 1 < r2_h;
+                            for lx in 0..r2_w {
+                                let gx = x_base + lx as i64;
+                                if !params.seamless && (gx < 0 || gx >= w_i) {
+                                    continue;
+                                }
+                                let px = gx.rem_euclid(w_i) as usize;
+                                let idx = py * w_u + px;
+                                let in_r1 = in_r1_y && lx >= 1 && lx + 1 < r2_w;
+                                apply_paint_fill_pixel_ex(
+                                    out, layer, idx, base_op, mat_h, mat_r, mat_m, mat_a, mat_e,
+                                    in_r1,
+                                );
+                            }
                         }
                     }
 
-                    if need_normal_delta {
+                    if need_height_delta {
                         for ly in 0..r2_h {
                             let gy = y_base + ly as i64;
                             let py = if params.seamless {
@@ -4161,26 +5895,45 @@ impl LayerStack {
                                 let t = delta_h_local[(ly - 1) * r2_w + lx];
                                 let tr = delta_h_local[(ly - 1) * r2_w + (lx + 1)];
                                 let l = delta_h_local[ly * r2_w + (lx - 1)];
+                                let c = delta_h_local[ly * r2_w + lx];
                                 let r = delta_h_local[ly * r2_w + (lx + 1)];
                                 let bl = delta_h_local[(ly + 1) * r2_w + (lx - 1)];
                                 let b = delta_h_local[(ly + 1) * r2_w + lx];
                                 let br = delta_h_local[(ly + 1) * r2_w + (lx + 1)];
 
-                                let dx = ((tr * k_side + r * k_center + br * k_side)
-                                    - (tl * k_side + l * k_center + bl * k_side))
-                                    / div;
-                                let dy = ((bl * k_side + b * k_center + br * k_side)
-                                    - (tl * k_side + t * k_center + tr * k_side))
-                                    / div;
-
-                                if dx.abs() > 1e-6 || dy.abs() > 1e-6 {
-                                    let idx = py * w_u + px;
-                                    let cur = out.normal[idx];
-                                    out.normal[idx] = normalize3([
-                                        cur[0] - dx * strength,
-                                        cur[1] - dy * strength * flip_y,
-                                        cur[2],
-                                    ]);
+                                let idx = py * w_u + px;
+                                if need_normal_delta {
+                                    let dx = ((tr * k_side + r * k_center + br * k_side)
+                                        - (tl * k_side + l * k_center + bl * k_side))
+                                        / div;
+                                    let dy = ((bl * k_side + b * k_center + br * k_side)
+                                        - (tl * k_side + t * k_center + tr * k_side))
+                                        / div;
+                                    let mut nx = -dx * strength;
+                                    let mut ny = -dy * strength * flip_y;
+                                    if detail_str > 1e-6 {
+                                        let d_dx = (r - l) * 0.5;
+                                        let d_dy = (b - t) * 0.5;
+                                        nx -= d_dx * detail_str;
+                                        ny -= d_dy * detail_str * flip_y;
+                                    }
+                                    if nx.abs() > 1e-6 || ny.abs() > 1e-6 {
+                                        let cur = out.normal[idx];
+                                        out.normal[idx] =
+                                            normalize3([cur[0] + nx, cur[1] + ny, cur[2]]);
+                                    }
+                                }
+                                if need_ao_delta {
+                                    let avg_neighbors = (tl + t + tr + l + r + bl + b + br) / 8.0;
+                                    let cavity = (avg_neighbors - c).max(0.0);
+                                    if cavity > 1e-6 {
+                                        let mut ao_factor = (1.0 - cavity * 3.5 * params.ao_intensity)
+                                            .clamp(0.12, 1.0);
+                                        if (ao_pow - 1.0).abs() >= 1e-6 {
+                                            ao_factor = ao_factor.powf(ao_pow).clamp(0.05, 1.0);
+                                        }
+                                        out.ao[idx] = (out.ao[idx] * ao_factor).clamp(0.05, 1.0);
+                                    }
                                 }
                             }
                         }
@@ -4313,20 +6066,227 @@ fn shift_pixel_buffer(src: &[u8], w: u32, h: u32, bpp: usize, dx: i32, dy: i32) 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_paint_fill_delta_normal_and_ao(
+    out: &mut PbrMaps,
+    delta_h: &[f32],
+    w: u32,
+    h: u32,
+    params: &ChannelParams,
+    options: &PbrGeneratorOptions,
+    need_normal_delta: bool,
+    need_ao_delta: bool,
+) {
+    if (!need_normal_delta && !need_ao_delta) || w == 0 || h == 0 {
+        return;
+    }
+    let (k_side, k_center, div) = resolve_layer_normal_kernel(params, options);
+    let flip_y = if params.normal_flip_y { -1.0f32 } else { 1.0f32 };
+    let strength = params.normal_strength;
+    let detail_str = if options.normal_detail_strength.is_finite() {
+        options.normal_detail_strength.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let detail_rad = options.normal_detail_radius.clamp(1, 4) as i32;
+    let ao_rad = options.ao_radius.clamp(1, 8) as i32;
+    let ao_pow = if options.ao_power.is_finite() {
+        options.ao_power.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+
+    let sample_d = |sx: i32, sy: i32| -> f32 {
+        let (wx, wy) = if params.seamless {
+            (sx.rem_euclid(w as i32), sy.rem_euclid(h as i32))
+        } else {
+            (sx.clamp(0, w as i32 - 1), sy.clamp(0, h as i32 - 1))
+        };
+        delta_h[(wy as usize) * (w as usize) + (wx as usize)]
+    };
+
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let tl = sample_d(x - 1, y - 1);
+            let t = sample_d(x, y - 1);
+            let tr = sample_d(x + 1, y - 1);
+            let l = sample_d(x - 1, y);
+            let r = sample_d(x + 1, y);
+            let bl = sample_d(x - 1, y + 1);
+            let b = sample_d(x, y + 1);
+            let br = sample_d(x + 1, y + 1);
+            let idx = (y as usize) * (w as usize) + (x as usize);
+
+            if need_normal_delta {
+                let dx = ((tr * k_side + r * k_center + br * k_side)
+                    - (tl * k_side + l * k_center + bl * k_side))
+                    / div;
+                let dy = ((bl * k_side + b * k_center + br * k_side)
+                    - (tl * k_side + t * k_center + tr * k_side))
+                    / div;
+                let mut nx = -dx * strength;
+                let mut ny = -dy * strength * flip_y;
+                if detail_str > 1e-6 {
+                    let d_dx = (sample_d(x + detail_rad, y) - sample_d(x - detail_rad, y))
+                        / (2.0 * detail_rad as f32);
+                    let d_dy = (sample_d(x, y + detail_rad) - sample_d(x, y - detail_rad))
+                        / (2.0 * detail_rad as f32);
+                    nx -= d_dx * detail_str;
+                    ny -= d_dy * detail_str * flip_y;
+                }
+                if nx.abs() > 1e-6 || ny.abs() > 1e-6 {
+                    let cur = out.normal[idx];
+                    out.normal[idx] = normalize3([cur[0] + nx, cur[1] + ny, cur[2]]);
+                }
+            }
+
+            if need_ao_delta {
+                let c = delta_h[idx];
+                let avg_neighbors = if ao_rad == 1 {
+                    (tl + t + tr + l + r + bl + b + br) / 8.0
+                } else {
+                    let mut sum = 0.0f32;
+                    let mut weight_sum = 0.0f32;
+                    for ring in 1..=ao_rad {
+                        let w_ring = 1.0 / (ring as f32);
+                        for &(ox, oy) in &CAVITY_AO_DIRS8 {
+                            sum += sample_d(x + ox * ring, y + oy * ring) * w_ring;
+                            weight_sum += w_ring;
+                        }
+                    }
+                    sum / weight_sum.max(1e-6)
+                };
+                let cavity = (avg_neighbors - c).max(0.0);
+                if cavity > 1e-6 {
+                    let mut ao_factor = (1.0 - cavity * 3.5 * params.ao_intensity).clamp(0.12, 1.0);
+                    if (ao_pow - 1.0).abs() >= 1e-6 {
+                        ao_factor = ao_factor.powf(ao_pow).clamp(0.05, 1.0);
+                    }
+                    out.ao[idx] = (out.ao[idx] * ao_factor).clamp(0.05, 1.0);
+                }
+            }
+        }
+    }
+}
+
+fn compute_delta_normal_xy(
+    delta_h: &[f32],
+    w: u32,
+    h: u32,
+    params: &ChannelParams,
+    options: &PbrGeneratorOptions,
+) -> Vec<[f32; 2]> {
+    let count = (w as usize).saturating_mul(h as usize);
+    let mut out = vec![[0.0f32, 0.0]; count];
+    if w == 0 || h == 0 || delta_h.len() < count {
+        return out;
+    }
+    let (k_side, k_center, div) = resolve_layer_normal_kernel(params, options);
+    let flip_y = if params.normal_flip_y { -1.0f32 } else { 1.0f32 };
+    let strength = params.normal_strength;
+    let detail_str = if options.normal_detail_strength.is_finite() {
+        options.normal_detail_strength.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let detail_rad = options.normal_detail_radius.clamp(1, 4) as i32;
+
+    let sample_d = |sx: i32, sy: i32| -> f32 {
+        let (wx, wy) = if params.seamless {
+            (sx.rem_euclid(w as i32), sy.rem_euclid(h as i32))
+        } else {
+            (sx.clamp(0, w as i32 - 1), sy.clamp(0, h as i32 - 1))
+        };
+        delta_h[(wy as usize) * (w as usize) + (wx as usize)]
+    };
+
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let tl = sample_d(x - 1, y - 1);
+            let t = sample_d(x, y - 1);
+            let tr = sample_d(x + 1, y - 1);
+            let l = sample_d(x - 1, y);
+            let r = sample_d(x + 1, y);
+            let bl = sample_d(x - 1, y + 1);
+            let b = sample_d(x, y + 1);
+            let br = sample_d(x + 1, y + 1);
+            let idx = (y as usize) * (w as usize) + (x as usize);
+
+            let dx = ((tr * k_side + r * k_center + br * k_side)
+                - (tl * k_side + l * k_center + bl * k_side))
+                / div;
+            let dy = ((bl * k_side + b * k_center + br * k_side)
+                - (tl * k_side + t * k_center + tr * k_side))
+                / div;
+            let mut nx = -dx * strength;
+            let mut ny = -dy * strength * flip_y;
+            if detail_str > 1e-6 {
+                let d_dx = (sample_d(x + detail_rad, y) - sample_d(x - detail_rad, y))
+                    / (2.0 * detail_rad as f32);
+                let d_dy = (sample_d(x, y + detail_rad) - sample_d(x, y - detail_rad))
+                    / (2.0 * detail_rad as f32);
+                nx -= d_dx * detail_str;
+                ny -= d_dy * detail_str * flip_y;
+            }
+            out[idx] = [nx, ny];
+        }
+    }
+    out
+}
+
+#[inline]
+fn cone_tangent_normal(t: [f32; 3], out_a: f32, b: f32) -> [f32; 3] {
+    let xy_len = (t[0] * t[0] + t[1] * t[1]).sqrt();
+    if xy_len > 1e-8 {
+        let nz = -(out_a / b).clamp(0.0, 1.0);
+        let nxy = (1.0 - nz * nz).max(0.0).sqrt();
+        normalize3([nxy * (t[0] / xy_len), nxy * (t[1] / xy_len), nz])
+    } else {
+        [0.0, 0.0, -1.0]
+    }
+}
+
+#[inline]
+fn solve_normal_for_alpha(target_n: [f32; 3], out_a: f32) -> [f32; 3] {
+    let t = normalize3(target_n);
+    if out_a <= 1e-6 || out_a >= 1.0 - 1e-6 {
+        return t;
+    }
+    let b = 1.0 - out_a;
+    let tz = t[2];
+    let disc = out_a * out_a - b * b * (1.0 - tz * tz).max(0.0);
+    if disc < 0.0 {
+        return cone_tangent_normal(t, out_a, b);
+    }
+    let s = b * tz + disc.sqrt();
+    if s <= 0.0 {
+        return cone_tangent_normal(t, out_a, b);
+    }
+    normalize3([
+        s * t[0] / out_a,
+        s * t[1] / out_a,
+        (s * tz - b) / out_a,
+    ])
+}
+
 fn compute_normals_from_height(
     height_map: &[f32],
     w: u32,
     h: u32,
     params: &ChannelParams,
+    options: &PbrGeneratorOptions,
 ) -> Vec<[f32; 3]> {
     let count = (w as usize).saturating_mul(h as usize);
     let mut normals = vec![[0.0, 0.0, 1.0]; count];
-    let (k_side, k_center, div) = match params.normal_kernel {
-        NormalKernel::Sobel => (1.0f32, 2.0f32, 4.0f32),
-        NormalKernel::Scharr => (3.0f32, 10.0f32, 16.0f32),
-    };
+    let (k_side, k_center, div) = resolve_layer_normal_kernel(params, options);
     let flip_y = if params.normal_flip_y { -1.0f32 } else { 1.0f32 };
     let strength = params.normal_strength;
+    let detail_str = if options.normal_detail_strength.is_finite() {
+        options.normal_detail_strength.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let detail_rad = options.normal_detail_radius.clamp(1, 4) as i32;
     let sample = |sx: i32, sy: i32| -> f32 {
         let (wx, wy) = if params.seamless {
             (sx.rem_euclid(w as i32), sy.rem_euclid(h as i32))
@@ -4354,8 +6314,18 @@ fn compute_normals_from_height(
                 - (tl * k_side + t * k_center + tr * k_side))
                 / div;
 
+            let mut nx = -dx * strength;
+            let mut ny = -dy * strength * flip_y;
+            if detail_str > 1e-6 {
+                let d_dx = (sample(x + detail_rad, y) - sample(x - detail_rad, y))
+                    / (2.0 * detail_rad as f32);
+                let d_dy = (sample(x, y + detail_rad) - sample(x, y - detail_rad))
+                    / (2.0 * detail_rad as f32);
+                nx -= d_dx * detail_str;
+                ny -= d_dy * detail_str * flip_y;
+            }
             let idx = (y as usize) * (w as usize) + (x as usize);
-            normals[idx] = normalize3([-dx * strength, -dy * strength * flip_y, 1.0]);
+            normals[idx] = normalize3([nx, ny, 1.0]);
         }
     }
     normals
@@ -5078,5 +7048,40 @@ mod tests {
         o = base.clone();
         o.emission_sharpen = 0.5;
         assert_ne!(hash_pbr_options(&o), h0);
+    }
+
+    #[test]
+    fn solve_normal_for_alpha_handles_achievable_and_cone_clamped_targets() {
+        // Achievable normal at out_a = 0.45 reconstructs target_n accurately
+        let target = normalize3([-0.3, 0.2, 0.9]);
+        let out_a = 0.45f32;
+        let nv = solve_normal_for_alpha(target, out_a);
+        let blended = normalize3([
+            lerp(0.0, nv[0], out_a),
+            lerp(0.0, nv[1], out_a),
+            lerp(1.0, nv[2], out_a),
+        ]);
+        for c in 0..3 {
+            assert!((blended[c] - target[c]).abs() < 1e-5);
+        }
+
+        // Unachievable steep normal (disc < 0) at out_a = 0.25 projects onto achievable cone
+        // with unit length and preserves horizontal azimuth sign (no flip or collapse to +Z)
+        let steep = normalize3([0.95, -0.2, 0.1]);
+        let nv_cone = solve_normal_for_alpha(steep, 0.25);
+        let len_cone = (nv_cone[0] * nv_cone[0] + nv_cone[1] * nv_cone[1] + nv_cone[2] * nv_cone[2]).sqrt();
+        assert!((len_cone - 1.0).abs() < 1e-5);
+        let blended_cone = normalize3([
+            lerp(0.0, nv_cone[0], 0.25),
+            lerp(0.0, nv_cone[1], 0.25),
+            lerp(1.0, nv_cone[2], 0.25),
+        ]);
+        assert!(blended_cone[0] > 0.2 && blended_cone[1] < 0.0);
+
+        // Negative tz (tz <= 0) never flips horizontal normal sign
+        let neg_z = normalize3([0.6, 0.4, -0.3]);
+        let nv_neg = solve_normal_for_alpha(neg_z, 0.3);
+        assert!(nv_neg[0] > 0.0 && nv_neg[1] > 0.0);
+        assert!((nv_neg[2] - (-0.3 / 0.7)).abs() < 1e-5);
     }
 }

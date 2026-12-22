@@ -307,9 +307,11 @@ fn uv_dilation_expands_transparent_border_clamped_and_seamless() {
         palette: PalettePreset::GameBoy,
         dither_mode: DitherMode::Bayer4x4,
         dither_strength: 0.7,
+        dither_channels: pbrbuddy::types::ChannelMask::all(),
         seamless_wrap: true,
         uv_dilation_enabled: true,
         uv_dilation_px: 1,
+        ..RetroFilterSettings::default()
     };
     let (out, ow, oh) = apply_retro_filters(&img, 8, 8, &settings);
     assert_eq!((ow, oh), (16, 16));

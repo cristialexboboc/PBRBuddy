@@ -294,6 +294,16 @@ impl ChannelMask {
             ChannelId::Emission => self.emission = enabled,
         }
     }
+
+    pub const fn any_enabled(&self) -> bool {
+        self.diffuse
+            || self.height
+            || self.normal
+            || self.roughness
+            || self.metallic
+            || self.ao
+            || self.emission
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -377,6 +387,7 @@ pub enum LightPreset {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PbrMaps {
     pub width: u32,
     pub height: u32,
@@ -387,6 +398,12 @@ pub struct PbrMaps {
     pub metallic: Vec<f32>,
     pub ao: Vec<f32>,
     pub emission: Vec<[f32; 3]>,
+}
+
+impl Default for PbrMaps {
+    fn default() -> Self {
+        Self::neutral(0, 0)
+    }
 }
 
 impl PbrMaps {
@@ -408,9 +425,38 @@ impl PbrMaps {
             emission: vec![[0.0, 0.0, 0.0]; count],
         }
     }
+
+    /// Overwrites only the channels enabled in `mask` from `src` into `self`.
+    pub fn copy_selected_channels_from(&mut self, src: &Self, mask: &ChannelMask) {
+        if self.width != src.width || self.height != src.height {
+            return;
+        }
+        if mask.diffuse && self.diffuse.len() == src.diffuse.len() {
+            self.diffuse.copy_from_slice(&src.diffuse);
+        }
+        if mask.height && self.height_map.len() == src.height_map.len() {
+            self.height_map.copy_from_slice(&src.height_map);
+        }
+        if mask.normal && self.normal.len() == src.normal.len() {
+            self.normal.copy_from_slice(&src.normal);
+        }
+        if mask.roughness && self.roughness.len() == src.roughness.len() {
+            self.roughness.copy_from_slice(&src.roughness);
+        }
+        if mask.metallic && self.metallic.len() == src.metallic.len() {
+            self.metallic.copy_from_slice(&src.metallic);
+        }
+        if mask.ao && self.ao.len() == src.ao.len() {
+            self.ao.copy_from_slice(&src.ao);
+        }
+        if mask.emission && self.emission.len() == src.emission.len() {
+            self.emission.copy_from_slice(&src.emission);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelParams {
     pub height_contrast: f32,
     pub height_detail: f32,
@@ -474,7 +520,50 @@ impl ChannelParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PixelizerMode {
+    #[default]
+    TopLeft,
+    BlockAverage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PosterizeMode {
+    #[default]
+    Off,
+    Rgb555,
+    Rgb444,
+    Levels(u8),
+}
+
+impl PosterizeMode {
+    pub fn levels(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Rgb555 => 32,
+            Self::Rgb444 => 16,
+            Self::Levels(n) => {
+                if n < 2 {
+                    0
+                } else {
+                    n
+                }
+            }
+        }
+    }
+
+    pub fn from_levels(n: u8) -> Self {
+        match n {
+            0 | 1 => Self::Off,
+            16 => Self::Rgb444,
+            32 => Self::Rgb555,
+            other => Self::Levels(other),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RetroFilterSettings {
     pub pixelizer_enabled: bool,
     pub pixel_size: u32,
@@ -484,9 +573,17 @@ pub struct RetroFilterSettings {
     pub palette: PalettePreset,
     pub dither_mode: DitherMode,
     pub dither_strength: f32,
+    #[serde(default = "ChannelMask::all")]
+    pub dither_channels: ChannelMask,
     pub seamless_wrap: bool,
     pub uv_dilation_enabled: bool,
     pub uv_dilation_px: u32,
+    #[serde(default)]
+    pub posterize_levels: u8,
+    #[serde(default)]
+    pub pixelizer_mode: PixelizerMode,
+    #[serde(default)]
+    pub dither_seamless_wrap: bool,
 }
 
 impl Default for RetroFilterSettings {
@@ -500,9 +597,13 @@ impl Default for RetroFilterSettings {
             palette: PalettePreset::Hl1,
             dither_mode: DitherMode::Bayer4x4,
             dither_strength: 0.65,
+            dither_channels: ChannelMask::all(),
             seamless_wrap: true,
             uv_dilation_enabled: false,
             uv_dilation_px: 4,
+            posterize_levels: 0,
+            pixelizer_mode: PixelizerMode::TopLeft,
+            dither_seamless_wrap: false,
         }
     }
 }
@@ -515,6 +616,24 @@ impl RetroFilterSettings {
             self.target_size = Some((w.max(1), h.max(1)));
         }
         self.dither_strength = sanitize_f32(self.dither_strength, d.dither_strength, 0.0, 2.0);
+        if self.posterize_levels == 1 {
+            self.posterize_levels = 0;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.pixelizer_enabled
+            || self.posterize_levels >= 2
+            || self.dither_enabled
+            || (self.uv_dilation_enabled && self.uv_dilation_px > 0)
+    }
+
+    pub fn posterize_mode(&self) -> PosterizeMode {
+        PosterizeMode::from_levels(self.posterize_levels)
+    }
+
+    pub fn set_posterize_mode(&mut self, mode: PosterizeMode) {
+        self.posterize_levels = mode.levels();
     }
 }
 
@@ -697,16 +816,72 @@ impl PaintMaterial {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MaskSourceChannel {
+    #[default]
+    Luma,
+    Height,
+    Ao,
+    Curvature,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BaseOverrideChannel {
+    Height,
+    Normal,
+    Orm,
+    Emission,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BaseChannelOverrides {
-    #[serde(with = "opt_base64_bytes")]
+    #[serde(default, with = "opt_base64_bytes")]
     pub height: Option<Vec<u8>>,
-    #[serde(with = "opt_base64_bytes")]
+    #[serde(default, with = "opt_base64_bytes")]
     pub normal: Option<Vec<u8>>,
-    #[serde(with = "opt_base64_bytes")]
+    #[serde(default, with = "opt_base64_bytes")]
     pub orm: Option<Vec<u8>>,
-    #[serde(with = "opt_base64_bytes")]
+    #[serde(default, with = "opt_base64_bytes")]
     pub emission: Option<Vec<u8>>,
+}
+
+impl BaseChannelOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.height.is_none()
+            && self.normal.is_none()
+            && self.orm.is_none()
+            && self.emission.is_none()
+    }
+
+    pub fn has_any(&self) -> bool {
+        !self.is_empty()
+    }
+
+    pub fn has(&self, ch: BaseOverrideChannel) -> bool {
+        match ch {
+            BaseOverrideChannel::Height => self.height.is_some(),
+            BaseOverrideChannel::Normal => self.normal.is_some(),
+            BaseOverrideChannel::Orm => self.orm.is_some(),
+            BaseOverrideChannel::Emission => self.emission.is_some(),
+        }
+    }
+
+    pub fn clear(&mut self, ch: BaseOverrideChannel) {
+        match ch {
+            BaseOverrideChannel::Height => self.height = None,
+            BaseOverrideChannel::Normal => self.normal = None,
+            BaseOverrideChannel::Orm => self.orm = None,
+            BaseOverrideChannel::Emission => self.emission = None,
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.height = None;
+        self.normal = None;
+        self.orm = None;
+        self.emission = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -721,10 +896,16 @@ pub struct Layer {
     #[serde(with = "base64_bytes")]
     pub rgba: Vec<u8>,
     pub material: PaintMaterial,
+    #[serde(default)]
     pub filter: Option<RetroFilterSettings>,
-    #[serde(with = "opt_base64_bytes")]
+    #[serde(default, with = "opt_base64_bytes")]
     pub mask: Option<Vec<u8>>,
+    #[serde(default)]
     pub base_overrides: Option<BaseChannelOverrides>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub extended_filters: Option<ExtendedFilterOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1092,6 +1273,8 @@ pub enum ControlAction {
     SwapColors,
     Undo,
     Redo,
+    SaveProject,
+    SaveProjectAs,
     QuickReExport,
     CopySelection,
     PasteSelection,
@@ -1187,6 +1370,14 @@ impl Default for ControlBindings {
             KeyBinding::with_mods(KeyCode::Y, true, false, false),
         );
         bindings.insert(
+            ControlAction::SaveProject,
+            KeyBinding::with_mods(KeyCode::S, true, false, false),
+        );
+        bindings.insert(
+            ControlAction::SaveProjectAs,
+            KeyBinding::with_mods(KeyCode::S, true, true, false),
+        );
+        bindings.insert(
             ControlAction::QuickReExport,
             KeyBinding::with_mods(KeyCode::E, true, true, false),
         );
@@ -1263,9 +1454,36 @@ pub enum NormalFilterKernel {
     Prewitt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HeightAlgorithm {
+    #[default]
+    Luminance,
+    MultiScaleRelief,
+    NormalToHeight,
+    NeuralOnnx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NormalAlgorithm {
+    FromHeight(NormalFilterKernel),
+    MultiScale,
+    NeuralOnnx,
+}
+
+impl Default for NormalAlgorithm {
+    fn default() -> Self {
+        Self::FromHeight(NormalFilterKernel::Scharr)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PbrGeneratorOptions {
+    pub height_algorithm: HeightAlgorithm,
+    pub normal_algorithm: NormalAlgorithm,
+    pub curvature_strength: f32,
+    pub curvature_roughness_influence: f32,
+    pub curvature_diffuse_influence: f32,
     pub diffuse_deshadow: f32,
     pub diffuse_ao_bake: f32,
     pub diffuse_saturation: f32,
@@ -1307,6 +1525,11 @@ pub struct PbrGeneratorOptions {
 impl Default for PbrGeneratorOptions {
     fn default() -> Self {
         Self {
+            height_algorithm: HeightAlgorithm::Luminance,
+            normal_algorithm: NormalAlgorithm::FromHeight(NormalFilterKernel::Scharr),
+            curvature_strength: 0.0,
+            curvature_roughness_influence: 0.0,
+            curvature_diffuse_influence: 0.0,
             diffuse_deshadow: 0.0,
             diffuse_ao_bake: 0.0,
             diffuse_saturation: 1.0,
@@ -1410,6 +1633,20 @@ impl PbrGeneratorOptions {
         }
         self.emission_blur_radius = self.emission_blur_radius.min(16);
         self.emission_sharpen = sanitize_f32(self.emission_sharpen, d.emission_sharpen, 0.0, 3.0);
+        self.curvature_strength =
+            sanitize_f32(self.curvature_strength, d.curvature_strength, 0.0, 4.0);
+        self.curvature_roughness_influence = sanitize_f32(
+            self.curvature_roughness_influence,
+            d.curvature_roughness_influence,
+            -2.0,
+            2.0,
+        );
+        self.curvature_diffuse_influence = sanitize_f32(
+            self.curvature_diffuse_influence,
+            d.curvature_diffuse_influence,
+            -2.0,
+            2.0,
+        );
     }
 }
 
@@ -1500,6 +1737,16 @@ impl ExtendedFilterOptions {
                 self.dither_palette_id = Some(trimmed.to_string());
             }
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.tileable_enabled
+            || self.hsl_enabled
+            || self.levels_enabled
+            || (self.blur_enabled && self.blur_radius > 0)
+            || (self.sharpen_enabled && self.sharpen_amount > 0.0)
+            || (self.emboss_enabled && self.emboss_strength > 0.0)
+            || (self.noise_enabled && self.noise_amount > 0.0)
     }
 }
 
@@ -2038,6 +2285,8 @@ mod tests {
         let new_actions = [
             ControlAction::ToolSelectRect,
             ControlAction::ToolCloneStamp,
+            ControlAction::SaveProject,
+            ControlAction::SaveProjectAs,
             ControlAction::QuickReExport,
             ControlAction::CopySelection,
             ControlAction::PasteSelection,

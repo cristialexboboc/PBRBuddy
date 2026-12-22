@@ -160,6 +160,7 @@ fn differential_parity_derive_pbr_maps_with_rules_vs_legacy_across_nontrivial_op
         emission_preserve_hue: false,
         emission_blur_radius: 1,
         emission_sharpen: 0.3,
+        ..PbrGeneratorOptions::default()
     };
 
     // derive_pbr_maps_ex vs derive_pbr_maps_with_rules (ChannelMask::all)

@@ -744,7 +744,7 @@ fn render_topic_body(
                 "Viewport, Project & Channels",
                 &[
                     "F1: Open/close Help Center | F11: Fullscreen | F: Recenter active 2D/3D viewport | F12: 3D Screenshot.",
-                    "Ctrl+S: Save .pbrb | Ctrl+Shift+E: Quick Re-Export | Ctrl+Z / Ctrl+Y: Undo / Redo.",
+                    "Ctrl+S: Save .pbrb | Ctrl+Shift+S: Save .pbrb As... | Ctrl+Shift+E: Quick Re-Export | Ctrl+Z / Ctrl+Y: Undo / Redo.",
                     "1..8: Channel Solo (1:Final Lit, 2:Diffuse, 3:Height R16, 4:Normal, 5:Roughness, 6:Metallic, 7:AO, 8:Emission).",
                 ],
             );
