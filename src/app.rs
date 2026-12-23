@@ -24,7 +24,7 @@ use crate::mesh::{
 };
 use crate::palette::PaletteLibrary;
 use crate::pbr::{
-    apply_channel_mask_neutral, derive_pbr_maps_with_rules_into, downsample_rgba_proxy,
+    apply_channel_mask_neutral, derive_pbr_maps_with_context_into, downsample_rgba_proxy,
     generate_sample_crate_texture, solo_channel_rgba,
 };
 use crate::preferences::{Preferences, PreferencesSection};
@@ -645,6 +645,7 @@ pub struct PbrBuddyApp {
     pub custom_mesh_name: Option<String>,
     pub cached_maps: PbrMaps,
     composite_cache: CompositeCache,
+    pub neural_runtime: crate::neural::NeuralRuntime,
     pub proxy_maps: Option<PbrMaps>,
     dirty_maps: bool,
     dirty_maps_rect: Option<[u32; 4]>,
@@ -728,6 +729,9 @@ pub struct PbrBuddyApp {
     pub hub_ui: crate::ui_hub::HubUiState,
     pub tour: crate::ui_tour::TourState,
     pub tour_rects: crate::ui_tour::TourRects,
+    pub show_generator_modal: bool,
+    pub generator_opts: crate::generators::ProceduralGenOptions,
+    pub generator_as_base_layer: bool,
     pub is_fullscreen: bool,
     pub recent_colors: Vec<[u8; 4]>,
     pub dither_palette_search: String,
@@ -748,6 +752,7 @@ pub struct PbrBuddyApp {
     last_raw_pressure: f32,
     rmb_held_3d: bool,
     orbit_cursor_locked: bool,
+    painting_3d_uses_2d_bridge: bool,
     last_3d_render_size: [u32; 2],
     pub last_mesh_warnings: Vec<String>,
     pub status_hint: String,
@@ -885,6 +890,7 @@ impl PbrBuddyApp {
             custom_mesh_name: None,
             cached_maps,
             composite_cache,
+            neural_runtime: crate::neural::NeuralRuntime::new(),
             proxy_maps: None,
             dirty_maps: false,
             dirty_maps_rect: None,
@@ -975,6 +981,9 @@ impl PbrBuddyApp {
             hub_ui: Default::default(),
             tour: Default::default(),
             tour_rects: Default::default(),
+            show_generator_modal: false,
+            generator_opts: crate::generators::ProceduralGenOptions::default(),
+            generator_as_base_layer: true,
             is_fullscreen: false,
             recent_colors: vec![fg_color, [0x3A, 0x42, 0x34, 255]],
             dither_palette_search: String::new(),
@@ -995,6 +1004,7 @@ impl PbrBuddyApp {
             last_raw_pressure: 1.0,
             rmb_held_3d: false,
             orbit_cursor_locked: false,
+            painting_3d_uses_2d_bridge: false,
             last_3d_render_size: [360, 320],
             last_mesh_warnings: Vec::new(),
             status_hint: "Ready — Paint on the 2D canvas or tweak PBR Gen sliders for live updates."
@@ -1145,6 +1155,22 @@ impl PbrBuddyApp {
 
     pub fn open_help_topic(&mut self, topic: crate::ui_help::HelpTopic) {
         self.help_ui.active_topic = topic;
+        let doc_id = match topic {
+            crate::ui_help::HelpTopic::QuickStart => "quick_start",
+            crate::ui_help::HelpTopic::PbrAndRules => "channel_height",
+            crate::ui_help::HelpTopic::PaintingAndSeamless => "tool_brushes",
+            crate::ui_help::HelpTopic::RetroAndPalettes => "filter_pixelizer_posterize",
+            crate::ui_help::HelpTopic::Viewport3D => "viewport_3d_pom",
+            crate::ui_help::HelpTopic::Exporting => "export_godot_blender_glb",
+            crate::ui_help::HelpTopic::Shortcuts => "shortcuts_reference",
+            crate::ui_help::HelpTopic::About => "themes_and_preferences",
+        };
+        self.help_ui.open_doc(doc_id);
+        self.show_overview_modal = true;
+    }
+
+    pub fn open_doc_entry(&mut self, doc_id: &'static str) {
+        self.help_ui.open_doc(doc_id);
         self.show_overview_modal = true;
     }
 
@@ -1192,6 +1218,15 @@ impl PbrBuddyApp {
             }
         }
 
+        self.neural_runtime.set_custom_model_path(
+            crate::neural::NeuralModelKind::Height,
+            prefs.general.custom_height_onnx_path.clone(),
+        );
+        self.neural_runtime.set_custom_model_path(
+            crate::neural::NeuralModelKind::Normal,
+            prefs.general.custom_normal_onnx_path.clone(),
+        );
+        self.composite_cache.invalidate();
         self.preferences = prefs;
         self.pending_dock_sync = true;
         self.dirty_2d_tex = true;
@@ -1626,7 +1661,7 @@ impl PbrBuddyApp {
         self.layers.should_preserve_non_diffuse_under_global_filters()
     }
 
-    fn apply_global_filters_to_maps(&self, maps: &mut PbrMaps) {
+    fn apply_global_filters_to_maps(&mut self, maps: &mut PbrMaps) {
         let ext_active = self.extended_filters_active();
         let retro_active = self.retro_filters_active();
         if !ext_active && !retro_active {
@@ -1683,7 +1718,7 @@ impl PbrBuddyApp {
                     apply_channel_mask_neutral(maps, &self.material_channels);
                 } else {
                     if has_pre_or_post_diff_filters {
-                        derive_pbr_maps_with_rules_into(
+                        derive_pbr_maps_with_context_into(
                             &base_diff,
                             maps.width,
                             maps.height,
@@ -1691,11 +1726,13 @@ impl PbrBuddyApp {
                             &self.pbr_options,
                             &self.material_channels,
                             &self.color_mask_rules,
+                            Some(&mut self.neural_runtime),
                             maps,
                         );
                     }
                     if flt.dither_channels.any_enabled() {
-                        let dithered_maps = crate::pbr::derive_pbr_maps_with_rules(
+                        let mut dithered_maps = PbrMaps::neutral(maps.width, maps.height);
+                        derive_pbr_maps_with_context_into(
                             &dithered_diff,
                             maps.width,
                             maps.height,
@@ -1703,6 +1740,8 @@ impl PbrBuddyApp {
                             &self.pbr_options,
                             &self.material_channels,
                             &self.color_mask_rules,
+                            Some(&mut self.neural_runtime),
+                            &mut dithered_maps,
                         );
                         maps.copy_selected_channels_from(&dithered_maps, &flt.dither_channels);
                     }
@@ -1720,7 +1759,7 @@ impl PbrBuddyApp {
                 maps.diffuse = diff;
                 apply_channel_mask_neutral(maps, &self.material_channels);
             } else {
-                derive_pbr_maps_with_rules_into(
+                derive_pbr_maps_with_context_into(
                     &diff,
                     maps.width,
                     maps.height,
@@ -1728,13 +1767,14 @@ impl PbrBuddyApp {
                     &self.pbr_options,
                     &self.material_channels,
                     &self.color_mask_rules,
+                    Some(&mut self.neural_runtime),
                     maps,
                 );
             }
         }
     }
 
-    fn compute_proxy_maps(&self) -> PbrMaps {
+    fn compute_proxy_maps(&mut self) -> PbrMaps {
         let w = self.layers.width.max(1);
         let h = self.layers.height.max(1);
         let max_dim = 1024u32;
@@ -1814,13 +1854,14 @@ impl PbrBuddyApp {
         let ext_or_retro = self.extended_filters_active() || self.retro_filters_active();
         if !ext_or_retro {
             if let Some(rect) = self.dirty_maps_rect {
-                let updated = self.layers.composite_rect_with_rules_into(
+                let updated = self.layers.composite_rect_with_rules_and_neural_into(
                     &self.channel_params,
                     &self.pbr_options,
                     &self.material_channels,
                     &self.color_mask_rules,
                     rect,
                     &mut self.composite_cache,
+                    Some(&mut self.neural_runtime),
                     &mut self.cached_maps,
                 );
                 let full_rect = [0, 0, self.layers.width, self.layers.height];
@@ -1837,24 +1878,26 @@ impl PbrBuddyApp {
                     }
                 }
             } else {
-                self.layers.composite_with_cache_with_rules_into(
+                self.layers.composite_with_cache_with_rules_and_neural_into(
                     &self.channel_params,
                     &self.pbr_options,
                     &self.material_channels,
                     &self.color_mask_rules,
                     &mut self.composite_cache,
+                    Some(&mut self.neural_runtime),
                     &mut self.cached_maps,
                 );
                 self.dirty_2d_rect = None;
                 self.dirty_3d_rect = None;
             }
         } else {
-            self.layers.composite_with_cache_with_rules_into(
+            self.layers.composite_with_cache_with_rules_and_neural_into(
                 &self.channel_params,
                 &self.pbr_options,
                 &self.material_channels,
                 &self.color_mask_rules,
                 &mut self.composite_cache,
+                Some(&mut self.neural_runtime),
                 &mut self.cached_maps,
             );
             let mut maps = std::mem::replace(&mut self.cached_maps, PbrMaps::neutral(0, 0));
@@ -2032,6 +2075,7 @@ impl PbrBuddyApp {
         self.layers = stack;
         self.history.clear();
         self.composite_cache.invalidate();
+        self.neural_runtime.clear_cached_results();
         self.locked_alpha_layer_ids.clear();
         self.color_mask_rules.clear();
         self.picking_rule_color_idx = None;
@@ -2155,6 +2199,7 @@ impl PbrBuddyApp {
         self.resize_target_h = self.layers.height;
         self.history.clear();
         self.composite_cache.invalidate();
+        self.neural_runtime.clear_cached_results();
         self.sync_selection_after_layer_change();
         self.dirty_project = false;
         self.autosave_dirty = false;
@@ -2305,9 +2350,10 @@ impl PbrBuddyApp {
             .unwrap_or("base.png")
             .to_string();
         self.history.push_snapshot(&self.layers);
-        if add_new_base_layer {
+        let base_idx = if add_new_base_layer {
             self.layers
                 .add_base_layer(name.clone(), rgba_img.into_raw(), ChannelMask::all());
+            self.layers.selected_index
         } else {
             let mut stack = LayerStack::new_with_base(w, h, name.clone(), rgba_img.into_raw());
             stack.add_paint_layer("Paint Layer 1", ChannelMask::all());
@@ -2315,13 +2361,34 @@ impl PbrBuddyApp {
             self.locked_alpha_layer_ids.clear();
             self.resize_target_w = w;
             self.resize_target_h = h;
+            0
+        };
+
+        // Auto-detect sibling companion PBR maps (e.g. *_normal, *_height, *_orm, *_roughness, etc.)
+        let detected = crate::export::detect_companion_maps(path);
+        let mut companion_note = String::new();
+        if !detected.is_empty() {
+            if let Ok((ov, loaded_count)) = crate::export::load_companion_overrides(
+                &detected,
+                self.layers.width,
+                self.layers.height,
+            ) {
+                if loaded_count > 0 {
+                    if let Some(layer) = self.layers.layers.get_mut(base_idx) {
+                        layer.base_overrides = Some(ov);
+                        notify_layer_mutated(layer);
+                    }
+                    companion_note = format!(" (+ {loaded_count} companion PBR map(s))");
+                }
+            }
         }
+
         self.watched_base_image = Some(path.to_path_buf());
         self.last_watched_meta = Self::read_file_meta(path);
         self.sync_selection_after_layer_change();
         self.mark_project_dirty();
         self.mark_maps_dirty();
-        self.status_hint = format!("Loaded base texture '{name}' ({w}x{h}).");
+        self.status_hint = format!("Loaded base texture '{name}' ({w}x{h}){companion_note}.");
         Ok(())
     }
 
@@ -2349,6 +2416,7 @@ impl PbrBuddyApp {
                         "jpg".to_string(),
                         "jpeg".to_string(),
                         "bmp".to_string(),
+                        "tga".to_string(),
                     ],
                 )],
                 pick_folder: false,
@@ -2706,6 +2774,237 @@ impl PbrBuddyApp {
                 Ok(None) => self.status_hint = "Load material preset cancelled.".to_string(),
                 Err(e) => self.status_hint = format!("Load preset dialog error: {e}"),
             },
+            DialogPurpose::LoadNeuralOnnx { is_normal } => {
+                let kind = if is_normal {
+                    crate::neural::NeuralModelKind::Normal
+                } else {
+                    crate::neural::NeuralModelKind::Height
+                };
+                match res.outcome {
+                    Ok(Some(path)) => {
+                        self.set_neural_model_path(kind, Some(path));
+                    }
+                    Ok(None) => {
+                        self.status_hint = "ONNX model selection cancelled.".to_string();
+                    }
+                    Err(e) => {
+                        self.status_hint = format!("ONNX dialog error: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_neural_model_path(
+        &mut self,
+        kind: crate::neural::NeuralModelKind,
+        path: Option<PathBuf>,
+    ) {
+        self.neural_runtime.set_custom_model_path(kind, path.clone());
+        match kind {
+            crate::neural::NeuralModelKind::Height => {
+                self.preferences.general.custom_height_onnx_path = path.clone();
+            }
+            crate::neural::NeuralModelKind::Normal => {
+                self.preferences.general.custom_normal_onnx_path = path.clone();
+            }
+        }
+        self.persist_preferences_if_configured();
+        self.composite_cache.invalidate();
+        self.recompute_maps_now();
+        let status = self.neural_runtime.last_status(kind).clone();
+        self.status_hint = match status {
+            crate::neural::NeuralModelStatus::Ready(p) => {
+                format!("Loaded ONNX model '{}'.", p.display())
+            }
+            crate::neural::NeuralModelStatus::Running { path, stage, .. } => {
+                format!(
+                    "Running ONNX '{}' ({stage}) in background...",
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model.onnx")
+                )
+            }
+            crate::neural::NeuralModelStatus::MissingWeights(_) => match path {
+                Some(p) => format!("ONNX model not found at '{}'.", p.display()),
+                None => "Cleared custom ONNX model path (using auto-discovery).".to_string(),
+            },
+            crate::neural::NeuralModelStatus::LoadError(err) => {
+                format!("ONNX model load error: {err}")
+            }
+        };
+    }
+
+    pub fn trigger_neural_generate(&mut self, kind: crate::neural::NeuralModelKind) {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let expected = (w as usize) * (h as usize) * 4;
+        let diffuse = if self.cached_maps.width == w
+            && self.cached_maps.height == h
+            && self.cached_maps.diffuse.len() == expected
+        {
+            self.cached_maps.diffuse.clone()
+        } else if let Some(base) = self.layers.layers.iter().find(|l| l.kind == LayerKind::Base) {
+            base.rgba.clone()
+        } else {
+            return;
+        };
+        if diffuse.len() != expected {
+            return;
+        }
+        let status = self.neural_runtime.trigger_manual_inference(
+            kind,
+            &diffuse,
+            w,
+            h,
+            self.channel_params.seamless,
+        );
+        self.composite_cache.invalidate();
+        self.recompute_maps_now();
+        self.status_hint = match status {
+            crate::neural::NeuralModelStatus::Ready(p) => {
+                format!("Generated ONNX map using '{}'.", p.display())
+            }
+            crate::neural::NeuralModelStatus::Running { path, stage, .. } => {
+                format!(
+                    "Running ONNX '{}' ({stage}) in background...",
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model.onnx")
+                )
+            }
+            crate::neural::NeuralModelStatus::MissingWeights(_) => {
+                format!(
+                    "No ONNX model found in '{}'.",
+                    self.neural_runtime.primary_models_dir().display()
+                )
+            }
+            crate::neural::NeuralModelStatus::LoadError(e) => {
+                format!("ONNX error: {e}")
+            }
+        };
+    }
+
+    pub fn bake_cached_neural_to_base(&mut self, kind: crate::neural::NeuralModelKind) {
+        let Some(base_idx) = self
+            .layers
+            .layers
+            .iter()
+            .position(|l| l.kind == LayerKind::Base)
+        else {
+            self.status_hint = "No Base layer found to bake ONNX map into.".to_string();
+            return;
+        };
+        match kind {
+            crate::neural::NeuralModelKind::Height => {
+                let Some((h_slice, w, h)) = self.neural_runtime.cached_height_map() else {
+                    self.status_hint = "No cached ONNX Height map to bake.".to_string();
+                    return;
+                };
+                let r16: Vec<u16> = h_slice
+                    .iter()
+                    .map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)
+                    .collect();
+                self.history.push_snapshot(&self.layers);
+                if self.layers.set_base_override_height_r16(
+                    base_idx,
+                    &r16,
+                    w,
+                    h,
+                    ResizeFilter::Bilinear,
+                ) {
+                    self.composite_cache.invalidate();
+                    self.mark_project_dirty();
+                    self.recompute_maps_now();
+                    self.status_hint =
+                        "Baked ONNX Height map into Base layer overrides (saved with .pbrb)."
+                            .to_string();
+                } else {
+                    self.history.undo_stack.pop();
+                    self.status_hint = "Could not bake Height override (check if Base layer is locked).".to_string();
+                }
+            }
+            crate::neural::NeuralModelKind::Normal => {
+                let Some((n_slice, w, h)) = self.neural_runtime.cached_normal_map() else {
+                    self.status_hint = "No cached ONNX Normal map to bake.".to_string();
+                    return;
+                };
+                let mut rgba = Vec::with_capacity(n_slice.len() * 4);
+                for n in n_slice {
+                    rgba.push(((n[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(((n[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(((n[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(255);
+                }
+                self.history.push_snapshot(&self.layers);
+                if self.layers.set_base_override_rgba(
+                    base_idx,
+                    crate::types::BaseOverrideChannel::Normal,
+                    &rgba,
+                    w,
+                    h,
+                    ResizeFilter::Bilinear,
+                ) {
+                    self.composite_cache.invalidate();
+                    self.mark_project_dirty();
+                    self.recompute_maps_now();
+                    self.status_hint =
+                        "Baked ONNX Normal map into Base layer overrides (saved with .pbrb)."
+                            .to_string();
+                } else {
+                    self.history.undo_stack.pop();
+                    self.status_hint = "Could not bake Normal override (check if Base layer is locked).".to_string();
+                }
+            }
+        }
+    }
+
+    fn action_browse_neural_model(
+        &mut self,
+        kind: crate::neural::NeuralModelKind,
+        ctx: Option<&egui::Context>,
+    ) {
+        let is_normal = kind == crate::neural::NeuralModelKind::Normal;
+        let models_dir = self.neural_runtime.primary_models_dir();
+        let default_dir = if models_dir.is_dir() {
+            Some(models_dir)
+        } else {
+            None
+        };
+        self.dialog_runner.spawn(
+            DialogRequest {
+                purpose: DialogPurpose::LoadNeuralOnnx { is_normal },
+                title: if is_normal {
+                    "Select Normal Estimation ONNX Model".to_string()
+                } else {
+                    "Select Depth / Height ONNX Model (e.g. Depth-Anything-V2-Small)".to_string()
+                },
+                default_dir,
+                default_name: None,
+                filters: vec![("ONNX Model".to_string(), vec!["onnx".to_string()])],
+                pick_folder: false,
+                save_dialog: false,
+            },
+            ctx,
+        );
+    }
+
+    fn action_open_models_folder(&mut self) {
+        let dir = self.neural_runtime.primary_models_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.status_hint = format!("Failed to create models folder '{}': {e}", dir.display());
+            return;
+        }
+        match crate::ui_export::open_folder_in_os(&dir) {
+            Ok(()) => {
+                self.status_hint = format!("Opened models folder: {}", dir.display());
+            }
+            Err(e) => {
+                self.status_hint = format!("Models folder: {} ({e})", dir.display());
+            }
         }
     }
 
@@ -3498,6 +3797,9 @@ impl PbrBuddyApp {
         let is_mask = self.edit_mask || tool == BrushTool::Mask;
         let layer_idx = self.layers.selected_index;
         let can_paint = self.layers.layers.get(layer_idx).is_some_and(|l| {
+            if l.locked {
+                return false;
+            }
             if is_mask {
                 l.mask.is_some()
             } else {
@@ -3711,11 +4013,65 @@ impl PbrBuddyApp {
         }
     }
 
+    fn raycast_3d_screen_to_texel(&self, pos: Pos2, well_rect: Rect) -> Option<[f32; 2]> {
+        let w = self.layers.width;
+        let h = self.layers.height;
+        if w == 0 || h == 0 || well_rect.width() <= 0.0 || well_rect.height() <= 0.0 {
+            return None;
+        }
+        let vr = [
+            well_rect.min.x,
+            well_rect.min.y,
+            well_rect.width(),
+            well_rect.height(),
+        ];
+        let aspect = (vr[2] / vr[3].max(1.0)).max(1e-4);
+        let double_sided = self
+            .meshes
+            .iter()
+            .all(crate::gl_viewport::is_mesh_double_sided);
+        let (origin, dir) = screen_point_to_ray([pos.x, pos.y], vr, &self.viewport.camera, aspect)?;
+        let hit = raycast_scene_ex(origin, dir, &self.meshes, self.viewport.tiling, double_sided)?;
+        let u = hit.uv[0].rem_euclid(1.0);
+        let v = hit.uv[1].rem_euclid(1.0);
+        Some([u * w as f32, v * h as f32])
+    }
+
+    fn tool_uses_2d_3d_paint_bridge(&self) -> bool {
+        matches!(
+            self.active_tool,
+            BrushTool::Eyedropper
+                | BrushTool::AlphaStamp
+                | BrushTool::Smudge
+                | BrushTool::CloneStamp
+        ) || self.brush_options.symmetry_x
+            || self.brush_options.symmetry_y
+            || self.brush_options.symmetry_radial > 1
+    }
+
     fn begin_3d_paint_stroke(&mut self, pos: Pos2, well_rect: Rect, raw_pressure: f32) {
         self.finish_active_stroke();
         let tool = self.active_tool;
+
+        if tool == BrushTool::Eyedropper {
+            if let Some([tx, ty]) = self.raycast_3d_screen_to_texel(pos, well_rect) {
+                let c = self.pick_visible_color(tx.floor() as i32, ty.floor() as i32);
+                self.set_fg_color(c);
+                self.status_hint = format!(
+                    "Picked 3D surface color #{:02X}{:02X}{:02X}.",
+                    c[0], c[1], c[2]
+                );
+            }
+            return;
+        }
+
         let is_mask = self.edit_mask || tool == BrushTool::Mask;
-        let can_paint = self.layers.selected_layer().is_some_and(|l| {
+        let selected = self.layers.selected_layer();
+        if selected.is_some_and(|l| l.locked) {
+            self.status_hint = "Selected layer is locked (unlock in Layers tab to paint).".to_string();
+            return;
+        }
+        let can_paint = selected.is_some_and(|l| {
             if is_mask {
                 l.mask.is_some()
             } else {
@@ -3730,6 +4086,25 @@ impl PbrBuddyApp {
             };
             return;
         }
+
+        if self.tool_uses_2d_3d_paint_bridge() {
+            if let Some([tx, ty]) = self.raycast_3d_screen_to_texel(pos, well_rect) {
+                if tool == BrushTool::CloneStamp && self.clone_source.is_none() {
+                    self.clone_source = Some([tx, ty]);
+                    self.status_hint = format!(
+                        "Clone source set on 3D surface at ({:.0}, {:.0}). Paint to clone.",
+                        tx, ty
+                    );
+                    return;
+                }
+                self.painting_3d_active = true;
+                self.painting_3d_uses_2d_bridge = true;
+                self.handle_2d_press(tx, ty, raw_pressure);
+            }
+            return;
+        }
+
+        self.painting_3d_uses_2d_bridge = false;
         let target = if is_mask {
             PatchTarget::Mask
         } else {
@@ -3753,6 +4128,12 @@ impl PbrBuddyApp {
         if !self.painting_3d_active {
             return;
         }
+        if self.painting_3d_uses_2d_bridge {
+            if let Some([tx, ty]) = self.raycast_3d_screen_to_texel(pos, well_rect) {
+                self.handle_2d_drag(tx, ty, raw_pressure);
+            }
+            return;
+        }
         let p1 = [pos.x, pos.y];
         let p0 = self.last_paint_3d_screen_pos.unwrap_or(p1);
         self.last_paint_3d_screen_pos = Some(p1);
@@ -3767,9 +4148,15 @@ impl PbrBuddyApp {
 
     fn finish_3d_paint_stroke(&mut self) {
         if self.painting_3d_active {
+            let used_bridge = self.painting_3d_uses_2d_bridge;
             self.painting_3d_active = false;
+            self.painting_3d_uses_2d_bridge = false;
             self.last_paint_3d_screen_pos = None;
-            let _ = self.history.commit_tile_patch();
+            if used_bridge {
+                self.handle_2d_release(self.last_raw_pressure);
+            } else {
+                let _ = self.history.commit_tile_patch();
+            }
         }
     }
 
@@ -3957,7 +4344,12 @@ impl PbrBuddyApp {
         let fly_active = self.viewport.camera.nav_mode == NavMode::Fly || self.rmb_held_3d;
         for (kb, is_repeat) in pressed_bindings {
             if !is_repeat && kb == KeyBinding::new(KeyCode::F1) {
-                self.show_overview_modal = !self.show_overview_modal;
+                if let Some(doc_id) = self.help_ui.hovered_doc_id_this_frame {
+                    self.help_ui.open_doc(doc_id);
+                    self.show_overview_modal = true;
+                } else {
+                    self.show_overview_modal = !self.show_overview_modal;
+                }
                 continue;
             }
             if arrow_nudge_active
@@ -4741,6 +5133,10 @@ impl PbrBuddyApp {
                             self.action_import_base_texture(true, Some(ctx));
                             ui.close_menu();
                         }
+                        if ui.button("Generate Procedural Texture...").clicked() {
+                            self.show_generator_modal = true;
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if menu_button_with_shortcut(
                             ui,
@@ -5007,10 +5403,14 @@ impl PbrBuddyApp {
                     }
                     ui.separator();
 
-                    if vgui_button(ui, "Load Base", false, pal)
-                        .on_hover_text("Load a base texture image (PNG / JPG / BMP)")
-                        .clicked()
-                    {
+                    let load_base_resp = crate::ui_help::with_doc_tooltip(
+                        vgui_button(ui, "Load Base", false, pal),
+                        "quick_start",
+                        &app.controls,
+                        &mut app.help_ui,
+                        pal,
+                    );
+                    if load_base_resp.clicked() {
                         app.action_import_base_texture(false, Some(ctx));
                     }
                     ui.separator();
@@ -5042,10 +5442,14 @@ impl PbrBuddyApp {
                     );
 
                     ui.separator();
-                    if vgui_button(ui, "Seamless", app.seamless_paint, pal)
-                        .on_hover_text("Wrap painting and PBR derivation across texture edges")
-                        .clicked()
-                    {
+                    let seamless_resp = crate::ui_help::with_doc_tooltip(
+                        vgui_button(ui, "Seamless", app.seamless_paint, pal),
+                        "tool_symmetry_seamless",
+                        &app.controls,
+                        &mut app.help_ui,
+                        pal,
+                    );
+                    if seamless_resp.clicked() {
                         app.seamless_paint = !app.seamless_paint;
                         app.channel_params.seamless = app.seamless_paint;
                         app.mark_maps_dirty();
@@ -5422,6 +5826,12 @@ impl PbrBuddyApp {
                                     .monospace()
                                     .small()
                                     .color(pal.text_muted),
+                            );
+                            crate::ui_help::doc_help_button(
+                                ui,
+                                "tool_brushes",
+                                &mut self.help_ui,
+                                pal,
                             );
                         });
                         ui.separator();
@@ -5952,19 +6362,32 @@ impl PbrBuddyApp {
     }
 
     fn render_inspector_panel_contents(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-                        // 4-tab strip (wrapping cleanly for narrow docks)
+                        // 4-tab strip (wrapping cleanly for narrow docks) + contextual [?] doc button
                         ui.horizontal_wrapped(|ui| {
-                            for (tab, label) in [
-                                (InspectorTab::PbrGen, "PBR Gen"),
-                                (InspectorTab::Layers, "Layers"),
-                                (InspectorTab::RetroFilter, "Retro Filter"),
-                                (InspectorTab::Export, "Export"),
+                            for (tab, label, doc_id) in [
+                                (InspectorTab::PbrGen, "PBR Gen", "channel_height"),
+                                (InspectorTab::Layers, "Layers", "layer_stack"),
+                                (InspectorTab::RetroFilter, "Retro Filter", "filter_pixelizer_posterize"),
+                                (InspectorTab::Export, "Export", "export_formats_packing"),
                             ] {
-                                if vgui_button(ui, label, self.inspector_tab == tab, pal).clicked()
-                                {
+                                let resp = crate::ui_help::with_doc_tooltip(
+                                    vgui_button(ui, label, self.inspector_tab == tab, pal),
+                                    doc_id,
+                                    &self.controls,
+                                    &mut self.help_ui,
+                                    pal,
+                                );
+                                if resp.clicked() {
                                     self.inspector_tab = tab;
                                 }
                             }
+                            let cur_doc = match self.inspector_tab {
+                                InspectorTab::PbrGen => "channel_height",
+                                InspectorTab::Layers => "layer_stack",
+                                InspectorTab::RetroFilter => "filter_pixelizer_posterize",
+                                InspectorTab::Export => "export_formats_packing",
+                            };
+                            crate::ui_help::doc_help_button(ui, cur_doc, &mut self.help_ui, pal);
                         });
                         ui.separator();
 
@@ -6002,7 +6425,8 @@ impl PbrBuddyApp {
             ui.add_space(4.0);
         }
 
-        let outcome = crate::ui_pbr::render_pbr_gen_tab_with_rules_ex(
+        let neural_snapshot = crate::ui_pbr::NeuralUiSnapshot::from_runtime(&self.neural_runtime);
+        let outcome = crate::ui_pbr::render_pbr_gen_tab_with_rules_and_neural(
             ui,
             &mut self.channel_params,
             &mut self.pbr_options,
@@ -6012,8 +6436,31 @@ impl PbrBuddyApp {
             &mut self.pbr_rules_ui,
             self.picking_rule_color_idx,
             Some(&mut self.viewport.solo),
+            Some(&neural_snapshot),
             pal,
         );
+        if let Some(kind) = outcome.base.browse_neural_model {
+            let ctx = ui.ctx().clone();
+            self.action_browse_neural_model(kind, Some(&ctx));
+        }
+        if let Some(kind) = outcome.base.clear_neural_model {
+            self.set_neural_model_path(kind, None);
+        }
+        if let Some(kind) = outcome.base.retry_neural_model {
+            self.trigger_neural_generate(kind);
+        }
+        if let Some(kind) = outcome.base.bake_neural_to_base {
+            self.bake_cached_neural_to_base(kind);
+        }
+        if let Some(dim) = outcome.base.set_neural_dim {
+            self.neural_runtime.set_inference_dim(dim);
+            self.status_hint = format!(
+                "ONNX inference size set to {dim}px (click Generate ONNX / Regenerate to apply)."
+            );
+        }
+        if outcome.base.open_models_folder {
+            self.action_open_models_folder();
+        }
         if outcome.base.params_changed {
             self.seamless_paint = self.channel_params.seamless;
         }
@@ -6096,6 +6543,10 @@ impl PbrBuddyApp {
                 if ui.button("Base Layer from Image...").clicked() {
                     let ctx = ui.ctx().clone();
                     self.action_import_base_texture(true, Some(&ctx));
+                    ui.close_menu();
+                }
+                if ui.button("Procedural Layer...").clicked() {
+                    self.show_generator_modal = true;
                     ui.close_menu();
                 }
             });
@@ -6411,9 +6862,21 @@ impl PbrBuddyApp {
                 row_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let vis_lbl = if layer.visible { "V" } else { "-" };
-                        if vgui_button(ui, vis_lbl, layer.visible, pal).clicked() {
+                        if vgui_button(ui, vis_lbl, layer.visible, pal)
+                            .on_hover_text("Toggle layer visibility")
+                            .clicked()
+                        {
                             self.history.push_snapshot(&self.layers);
                             self.layers.set_visibility(rev_i, !layer.visible);
+                            stack_changed = true;
+                        }
+                        let lock_lbl = if layer.locked { "L" } else { "·" };
+                        if vgui_button(ui, lock_lbl, layer.locked, pal)
+                            .on_hover_text("Toggle full layer edit lock")
+                            .clicked()
+                        {
+                            self.history.push_snapshot(&self.layers);
+                            self.layers.toggle_locked(rev_i);
                             stack_changed = true;
                         }
 
@@ -6423,13 +6886,16 @@ impl PbrBuddyApp {
                             LayerKind::Paint => "PAINT",
                             LayerKind::Filter => "FILTER",
                         };
-                        let locked = self.locked_alpha_layer_ids.contains(&layer.id);
+                        let alpha_locked = self.locked_alpha_layer_ids.contains(&layer.id);
                         let mut name_text = layer.name.clone();
                         if layer.mask.is_some() {
                             name_text.push_str(" [M]");
                         }
-                        if locked {
-                            name_text.push_str(" [L]");
+                        if layer.locked {
+                            name_text.push_str(" [LOCK]");
+                        }
+                        if alpha_locked {
+                            name_text.push_str(" [α]");
                         }
                         if ui
                             .selectable_label(
@@ -6478,6 +6944,106 @@ impl PbrBuddyApp {
 
         ui.add_space(4.0);
 
+        // Base Layer Channel Overrides Inspector (when a Base layer is selected)
+        if let Some(sel) = self.layers.layers.get(self.layers.selected_index).cloned() {
+            if sel.kind == LayerKind::Base {
+                let ov = sel.base_overrides.clone().unwrap_or_default();
+                let active_count = [
+                    ov.height.is_some(),
+                    ov.normal.is_some(),
+                    ov.orm.is_some(),
+                    ov.emission.is_some(),
+                ]
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+                vgui_panel_frame(pal, true).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("BASE OVERRIDES ({active_count})"))
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if let Some(ref watched) = self.watched_base_image.clone() {
+                            if vgui_button(ui, "Auto-Detect", false, pal)
+                                .on_hover_text(
+                                    "Scan base texture folder for sibling _normal, _height, _orm, _roughness, _metallic, _ao, _emission maps",
+                                )
+                                .clicked()
+                            {
+                                let det = crate::export::detect_companion_maps(watched);
+                                if det.is_empty() {
+                                    self.status_hint =
+                                        "No companion PBR maps found next to base texture."
+                                            .to_string();
+                                } else if let Ok((loaded_ov, n)) =
+                                    crate::export::load_companion_overrides(
+                                        &det,
+                                        self.layers.width,
+                                        self.layers.height,
+                                    )
+                                {
+                                    self.history.push_snapshot(&self.layers);
+                                    if let Some(l) =
+                                        self.layers.layers.get_mut(self.layers.selected_index)
+                                    {
+                                        l.base_overrides = Some(loaded_ov);
+                                        notify_layer_mutated(l);
+                                        stack_changed = true;
+                                        self.status_hint =
+                                            format!("Attached {n} companion PBR map(s) to Base layer.");
+                                    }
+                                }
+                            }
+                        }
+                        if active_count > 0 && vgui_button(ui, "Clear All", false, pal).clicked() {
+                            self.history.push_snapshot(&self.layers);
+                            if let Some(l) = self.layers.layers.get_mut(self.layers.selected_index)
+                            {
+                                l.base_overrides = None;
+                                notify_layer_mutated(l);
+                                stack_changed = true;
+                            }
+                        }
+                    });
+                    if active_count == 0 {
+                        ui.label(
+                            egui::RichText::new(
+                                "No overrides active (channels are derived procedurally).",
+                            )
+                            .small()
+                            .color(pal.text_muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for (present, lbl, ch) in [
+                                (ov.height.is_some(), "Height", crate::types::BaseOverrideChannel::Height),
+                                (ov.normal.is_some(), "Normal", crate::types::BaseOverrideChannel::Normal),
+                                (ov.orm.is_some(), "ORM", crate::types::BaseOverrideChannel::Orm),
+                                (ov.emission.is_some(), "Emission", crate::types::BaseOverrideChannel::Emission),
+                            ] {
+                                if present {
+                                    if vgui_button(ui, &format!("{lbl} ×"), true, pal)
+                                        .on_hover_text(format!("Clear {lbl} override"))
+                                        .clicked()
+                                    {
+                                        self.history.push_snapshot(&self.layers);
+                                        if self
+                                            .layers
+                                            .clear_base_override(self.layers.selected_index, ch)
+                                        {
+                                            stack_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        }
+
         // Filter Layer Inspector (when a Filter layer is selected)
         if let Some(sel) = self.layers.layers.get(self.layers.selected_index).cloned() {
             if sel.kind == LayerKind::Filter {
@@ -6501,6 +7067,46 @@ impl PbrBuddyApp {
                             if vgui_button(ui, &format!("{sz}"), flt.pixel_size == sz, pal).clicked()
                             {
                                 flt.pixel_size = sz;
+                                flt_changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Sample:");
+                        egui::ComboBox::from_id_salt("filter_layer_pixelizer_mode_combo")
+                            .selected_text(match flt.pixelizer_mode {
+                                crate::types::PixelizerMode::TopLeft => "Top-Left",
+                                crate::types::PixelizerMode::BlockAverage => "Block Average",
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        flt.pixelizer_mode == crate::types::PixelizerMode::TopLeft,
+                                        "Top-Left (Crisp)",
+                                    )
+                                    .clicked()
+                                {
+                                    flt.pixelizer_mode = crate::types::PixelizerMode::TopLeft;
+                                    flt_changed = true;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        flt.pixelizer_mode
+                                            == crate::types::PixelizerMode::BlockAverage,
+                                        "Block Average (Smooth)",
+                                    )
+                                    .clicked()
+                                {
+                                    flt.pixelizer_mode = crate::types::PixelizerMode::BlockAverage;
+                                    flt_changed = true;
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Posterize:");
+                        for (lvl, lbl) in [(0u8, "Off"), (16u8, "RGB444"), (32u8, "RGB555")] {
+                            if vgui_button(ui, lbl, flt.posterize_levels == lvl, pal).clicked() {
+                                flt.posterize_levels = lvl;
                                 flt_changed = true;
                             }
                         }
@@ -6574,6 +7180,9 @@ impl PbrBuddyApp {
                         .checkbox(&mut flt.seamless_wrap, "Seamless Wrap")
                         .changed();
                     flt_changed |= ui
+                        .checkbox(&mut flt.dither_seamless_wrap, "Seamless Error-Diffusion Wrap")
+                        .changed();
+                    flt_changed |= ui
                         .checkbox(&mut flt.uv_dilation_enabled, "UV Dilation")
                         .changed();
                     if flt.uv_dilation_enabled {
@@ -6584,6 +7193,79 @@ impl PbrBuddyApp {
                         flt_slider_drag_stopped |= dil_resp.drag_stopped();
                         flt_slider_changed |= dil_resp.changed();
                         self.dragging_slider |= dil_resp.dragged();
+                    }
+
+                    ui.separator();
+                    let mut ext_opt = sel.extended_filters.clone();
+                    let mut ext_enabled = ext_opt.is_some();
+                    if ui
+                        .checkbox(&mut ext_enabled, "Per-Layer Extended Filters (HSL/Levels/Blur/Emboss)")
+                        .changed()
+                    {
+                        ext_opt = if ext_enabled {
+                            Some(ExtendedFilterOptions::default())
+                        } else {
+                            None
+                        };
+                        self.history.push_snapshot(&self.layers);
+                        self.layers.layers[self.layers.selected_index].extended_filters =
+                            ext_opt.clone();
+                        notify_layer_mutated(&mut self.layers.layers[self.layers.selected_index]);
+                        stack_changed = true;
+                    }
+                    if let Some(mut ext) = ext_opt {
+                        let mut ext_changed = false;
+                        ext_changed |= ui.checkbox(&mut ext.hsl_enabled, "HSL Adjust").changed();
+                        if ext.hsl_enabled {
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.hue_deg, -180.0..=180.0).text("Hue°"))
+                                .changed();
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.sat_mul, 0.0..=2.0).text("Sat"))
+                                .changed();
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.light_offset, -1.0..=1.0).text("Light"))
+                                .changed();
+                        }
+                        ext_changed |= ui.checkbox(&mut ext.blur_enabled, "Blur").changed();
+                        if ext.blur_enabled {
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.blur_radius, 0..=16).text("Radius"))
+                                .changed();
+                        }
+                        ext_changed |= ui.checkbox(&mut ext.sharpen_enabled, "Sharpen").changed();
+                        if ext.sharpen_enabled {
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.sharpen_amount, 0.0..=2.0).text("Amt"))
+                                .changed();
+                        }
+                        ext_changed |= ui.checkbox(&mut ext.emboss_enabled, "Emboss").changed();
+                        if ext.emboss_enabled {
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.emboss_strength, 0.0..=2.0).text("Str"))
+                                .changed();
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.emboss_angle_deg, 0.0..=360.0).text("Angle°"))
+                                .changed();
+                        }
+                        ext_changed |= ui.checkbox(&mut ext.noise_enabled, "Grain / Noise").changed();
+                        if ext.noise_enabled {
+                            ext_changed |= ui
+                                .add(egui::Slider::new(&mut ext.noise_amount, 0.0..=0.5).text("Amt"))
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Seed:");
+                                ext_changed |=
+                                    ui.add(egui::DragValue::new(&mut ext.noise_seed)).changed();
+                            });
+                        }
+                        if ext_changed {
+                            ext.sanitize_finite();
+                            self.layers.layers[self.layers.selected_index].extended_filters =
+                                Some(ext);
+                            notify_layer_mutated(&mut self.layers.layers[self.layers.selected_index]);
+                            stack_changed = true;
+                        }
                     }
                 });
                 if flt_slider_drag_started && !self.filter_drag_pushed {
@@ -6694,7 +7376,62 @@ impl PbrBuddyApp {
                             }
                         }
                     });
+                ui.label("Mode:");
+                egui::ComboBox::from_id_salt("retro_pixelizer_mode_combo")
+                    .selected_text(match self.retro_filters.pixelizer_mode {
+                        crate::types::PixelizerMode::TopLeft => "Top-Left",
+                        crate::types::PixelizerMode::BlockAverage => "Block Avg",
+                    })
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.retro_filters.pixelizer_mode
+                                    == crate::types::PixelizerMode::TopLeft,
+                                "Top-Left (Crisp)",
+                            )
+                            .clicked()
+                        {
+                            self.retro_filters.pixelizer_mode =
+                                crate::types::PixelizerMode::TopLeft;
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.retro_filters.pixelizer_mode
+                                    == crate::types::PixelizerMode::BlockAverage,
+                                "Block Average",
+                            )
+                            .clicked()
+                        {
+                            self.retro_filters.pixelizer_mode =
+                                crate::types::PixelizerMode::BlockAverage;
+                            changed = true;
+                        }
+                    });
             });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Posterize:");
+                for (lvl, lbl) in [(0u8, "Off"), (16u8, "RGB444"), (32u8, "RGB555")] {
+                    if vgui_button(ui, lbl, self.retro_filters.posterize_levels == lvl, pal)
+                        .clicked()
+                    {
+                        self.retro_filters.posterize_levels = lvl;
+                        changed = true;
+                    }
+                }
+            });
+            let mut post_lvl = self.retro_filters.posterize_levels;
+            let post_resp = ui.add(
+                egui::Slider::new(&mut post_lvl, 0..=64)
+                    .text("Levels (0=Off)"),
+            );
+            if post_resp.changed() {
+                self.retro_filters.posterize_levels = if post_lvl == 1 { 2 } else { post_lvl };
+                changed = true;
+            }
+            self.dragging_slider |= post_resp.dragged();
         });
 
         ui.add_space(4.0);
@@ -6877,6 +7614,12 @@ impl PbrBuddyApp {
             );
             changed |= dither_resp.changed();
             self.dragging_slider |= dither_resp.dragged();
+            changed |= ui
+                .checkbox(
+                    &mut self.retro_filters.dither_seamless_wrap,
+                    "Seamless Horizontal Wrap (Error Diffusion)",
+                )
+                .changed();
 
             let preview_colors = self
                 .resolve_dither_palette_colors()
@@ -7001,8 +7744,12 @@ impl PbrBuddyApp {
                     egui::Slider::new(&mut self.extended_filters.emboss_strength, 0.0..=2.0)
                         .text("Strength"),
                 );
-                changed |= r.changed();
-                self.dragging_slider |= r.dragged();
+                let r_ang = ui.add(
+                    egui::Slider::new(&mut self.extended_filters.emboss_angle_deg, 0.0..=360.0)
+                        .text("Angle°"),
+                );
+                changed |= r.changed() || r_ang.changed();
+                self.dragging_slider |= r.dragged() || r_ang.dragged();
             }
 
             changed |= ui
@@ -7015,9 +7762,15 @@ impl PbrBuddyApp {
                 );
                 changed |= r.changed();
                 self.dragging_slider |= r.dragged();
-                changed |= ui
-                    .checkbox(&mut self.extended_filters.noise_monochrome, "Monochrome")
-                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut self.extended_filters.noise_monochrome, "Monochrome")
+                        .changed();
+                    ui.label("Seed:");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut self.extended_filters.noise_seed).speed(1))
+                        .changed();
+                });
             }
 
             let can_bake = self
@@ -7458,6 +8211,7 @@ impl PbrBuddyApp {
                         .strong()
                         .color(pal.accent),
                 );
+                crate::ui_help::doc_help_button(ui, "viewport_3d_pom", &mut app.help_ui, pal);
 
                 let mesh_lbl = app
                     .custom_mesh_name
@@ -8032,6 +8786,7 @@ impl PbrBuddyApp {
                         .strong()
                         .color(pal.accent),
                 );
+                crate::ui_help::doc_help_button(ui, "viewport_2d_seamless", &mut app.help_ui, pal);
                 ui.menu_button("View ▾", |ui| {
                     ui.checkbox(&mut app.show_grid_2d, "Pixel Grid");
                     ui.checkbox(&mut app.show_uv_2d, "UV Wireframe Overlay");
@@ -10034,6 +10789,33 @@ impl PbrBuddyApp {
             .frame(vgui_panel_frame(pal, false))
             .show(ctx, |ui| {
                 let render_status_items = |ui: &mut egui::Ui, app: &mut PbrBuddyApp| {
+                    if app.neural_runtime.is_busy() {
+                        let mut active_info: Option<(&str, String, f32, f32)> = None;
+                        for (kind, lbl) in [
+                            (crate::neural::NeuralModelKind::Height, "ONNX Height"),
+                            (crate::neural::NeuralModelKind::Normal, "ONNX Normal"),
+                        ] {
+                            if let crate::neural::NeuralModelStatus::Running {
+                                stage,
+                                fraction,
+                                elapsed_secs,
+                                ..
+                            } = app.neural_runtime.probe_status(kind)
+                            {
+                                active_info = Some((lbl, stage, fraction, elapsed_secs));
+                                break;
+                            }
+                        }
+                        if let Some((lbl, stage, frac, secs)) = active_info {
+                            ui.add(
+                                egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                    .desired_width(210.0)
+                                    .animate(true)
+                                    .text(format!("{lbl}: {stage} ({secs:.1}s)")),
+                            );
+                            ui.separator();
+                        }
+                    }
                     ui.label(
                         egui::RichText::new(&app.status_hint)
                             .small()
@@ -10557,14 +11339,19 @@ impl PbrBuddyApp {
     }
 
     fn render_overview_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if let Some(doc_id) = self.help_ui.requested_open_doc.take() {
+            self.help_ui.open_doc(doc_id);
+            self.show_overview_modal = true;
+        }
         if !self.show_overview_modal {
             return;
         }
         let mut open = self.show_overview_modal;
-        let out = crate::ui_help::render_help_window(
+        let out = crate::ui_help::render_help_window_with_controls(
             ctx,
             &mut open,
             &mut self.help_ui,
+            &self.controls,
             pal,
             &self.alphas,
         );
@@ -10574,6 +11361,48 @@ impl PbrBuddyApp {
         }
         if out.open_preferences_modal {
             self.show_preferences_modal = true;
+        }
+        if let Some(jump) = out.ui_jump {
+            use crate::docs::DocUiJump;
+            match jump {
+                DocUiJump::PbrGenTab => {
+                    self.inspector_tab = InspectorTab::PbrGen;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::LayersTab => {
+                    self.inspector_tab = InspectorTab::Layers;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::RetroFilterTab => {
+                    self.inspector_tab = InspectorTab::RetroFilter;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::ExportTab => {
+                    self.inspector_tab = InspectorTab::Export;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::Preferences => {
+                    self.show_preferences_modal = true;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::Controls => {
+                    self.preferences_tab = PreferencesSection::ControlsShortcuts;
+                    self.show_preferences_modal = true;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::GeneratorModal => {
+                    self.show_generator_modal = true;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::ProjectHub => {
+                    self.hub_ui.open = true;
+                    self.show_overview_modal = false;
+                }
+                DocUiJump::GuidedTour => {
+                    self.show_overview_modal = false;
+                    self.start_tour();
+                }
+            }
         }
     }
 
@@ -10612,6 +11441,180 @@ impl PbrBuddyApp {
             self.preferences.general.recent_projects.clear();
             self.hub_ui.invalidate_cache();
             self.persist_preferences_if_configured();
+        }
+    }
+
+    pub fn apply_procedural_generator(&mut self) {
+        let w = self.layers.width.max(1);
+        let h = self.layers.height.max(1);
+        self.generator_opts.sanitize_finite();
+        let gen = crate::generators::generate_procedural_pbr(w, h, &self.generator_opts);
+        let label = format!("{} (Gen)", self.generator_opts.pattern.label());
+        self.history.push_snapshot(&self.layers);
+        if self.generator_as_base_layer {
+            self.layers
+                .add_base_layer(label.clone(), gen.diffuse.clone(), ChannelMask::all());
+            let idx = self.layers.selected_index;
+            if let Some(layer) = self.layers.layers.get_mut(idx) {
+                layer.base_overrides = Some(gen.to_base_overrides());
+                notify_layer_mutated(layer);
+            }
+        } else {
+            self.layers.add_paint_layer(label.clone(), ChannelMask::all());
+            let idx = self.layers.selected_index;
+            if let Some(layer) = self.layers.layers.get_mut(idx) {
+                layer.rgba = gen.diffuse;
+                notify_layer_mutated(layer);
+            }
+        }
+        self.sync_selection_after_layer_change();
+        self.mark_project_dirty();
+        self.mark_maps_dirty();
+        self.status_hint = format!("Generated seamless '{label}' ({w}x{h}).");
+    }
+
+    fn render_generator_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.show_generator_modal {
+            return;
+        }
+        let mut open = self.show_generator_modal;
+        let mut trigger_generate = false;
+        let mut close_clicked = false;
+        egui::Window::new("Procedural Seamless Texture Generator")
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(360.0)
+            .frame(vgui_panel_frame(pal, false))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Generates tileable Diffuse + Height + Roughness PBR textures.",
+                    )
+                    .small()
+                    .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Pattern:");
+                    egui::ComboBox::from_id_salt("proc_gen_pattern_combo")
+                        .selected_text(self.generator_opts.pattern.label())
+                        .show_ui(ui, |ui| {
+                            for pat in crate::generators::ProceduralPattern::ALL {
+                                ui.selectable_value(
+                                    &mut self.generator_opts.pattern,
+                                    pat,
+                                    pat.label(),
+                                );
+                            }
+                        });
+                });
+
+                ui.add(
+                    egui::Slider::new(&mut self.generator_opts.scale, 1.0..=32.0)
+                        .step_by(1.0)
+                        .text("Tile Scale"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Seed:");
+                    ui.add(egui::DragValue::new(&mut self.generator_opts.seed).speed(1));
+                    if vgui_button(ui, "Random", false, pal).clicked() {
+                        self.generator_opts.seed =
+                            self.generator_opts.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    }
+                });
+
+                match self.generator_opts.pattern {
+                    crate::generators::ProceduralPattern::DevGrid => {
+                        ui.add(
+                            egui::Slider::new(&mut self.generator_opts.grid_divisions, 1..=16)
+                                .text("Grid Divisions"),
+                        );
+                    }
+                    crate::generators::ProceduralPattern::BrickTile
+                    | crate::generators::ProceduralPattern::VoronoiStone => {
+                        ui.add(
+                            egui::Slider::new(&mut self.generator_opts.mortar_width, 0.01..=0.35)
+                                .text("Mortar / Gap Width"),
+                        );
+                    }
+                    crate::generators::ProceduralPattern::FbmNoise
+                    | crate::generators::ProceduralPattern::BrushedMetal => {
+                        ui.add(
+                            egui::Slider::new(&mut self.generator_opts.octaves, 1..=8)
+                                .text("Noise Octaves"),
+                        );
+                    }
+                    crate::generators::ProceduralPattern::Checker => {}
+                }
+
+                ui.add(
+                    egui::Slider::new(&mut self.generator_opts.height_contrast, 0.0..=1.0)
+                        .text("Height Contrast"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.generator_opts.roughness_base, 0.04..=1.0)
+                        .text("Base Roughness"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.generator_opts.roughness_variation, 0.0..=0.8)
+                        .text("Roughness Variation"),
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    let mut c1 = Color32::from_rgba_unmultiplied(
+                        self.generator_opts.primary_color[0],
+                        self.generator_opts.primary_color[1],
+                        self.generator_opts.primary_color[2],
+                        self.generator_opts.primary_color[3],
+                    );
+                    let mut c2 = Color32::from_rgba_unmultiplied(
+                        self.generator_opts.secondary_color[0],
+                        self.generator_opts.secondary_color[1],
+                        self.generator_opts.secondary_color[2],
+                        self.generator_opts.secondary_color[3],
+                    );
+                    let mut c3 = Color32::from_rgba_unmultiplied(
+                        self.generator_opts.mortar_or_line_color[0],
+                        self.generator_opts.mortar_or_line_color[1],
+                        self.generator_opts.mortar_or_line_color[2],
+                        self.generator_opts.mortar_or_line_color[3],
+                    );
+                    ui.label("Primary:");
+                    if ui.color_edit_button_srgba(&mut c1).changed() {
+                        self.generator_opts.primary_color = c1.to_array();
+                    }
+                    ui.label("Secondary:");
+                    if ui.color_edit_button_srgba(&mut c2).changed() {
+                        self.generator_opts.secondary_color = c2.to_array();
+                    }
+                    ui.label("Line/Mortar:");
+                    if ui.color_edit_button_srgba(&mut c3).changed() {
+                        self.generator_opts.mortar_or_line_color = c3.to_array();
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.generator_as_base_layer,
+                    "Add as Base Layer (attach generated Height & Roughness PBR overrides)",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if vgui_button(ui, "Generate Layer", true, pal).clicked() {
+                        trigger_generate = true;
+                    }
+                    if vgui_button(ui, "Close", false, pal).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        self.show_generator_modal = open && !close_clicked;
+        if trigger_generate {
+            self.apply_procedural_generator();
+            self.show_generator_modal = false;
         }
     }
 
@@ -10732,6 +11735,7 @@ impl PbrBuddyApp {
         }
 
         self.handle_global_shortcuts(ctx);
+        self.help_ui.begin_frame();
 
         let pal = ThemePalette::for_theme(self.theme);
         let window_rect = ctx.screen_rect();
@@ -10859,10 +11863,17 @@ impl PbrBuddyApp {
         self.last_layout_report.right_dock_rect = right_dock_rect;
         self.pending_dock_sync = false;
 
+        if self.neural_runtime.poll_background_jobs() {
+            self.composite_cache.invalidate();
+            self.dirty_maps = true;
+            self.dirty_maps_rect = None;
+            self.recompute_maps_now();
+            self.status_hint = "ONNX neural inference finished.".to_string();
+        }
         if self.preferences.general.auto_recompute_pbr {
             self.recompute_maps_if_needed();
         }
-        if self.pending_full_res_recompute.is_some() {
+        if self.pending_full_res_recompute.is_some() || self.neural_runtime.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
 
@@ -10878,6 +11889,7 @@ impl PbrBuddyApp {
         self.render_overview_modal(ctx, &pal);
         self.render_discard_confirm_modal(ctx, &pal);
         self.render_splash_hub_modal(ctx, &pal);
+        self.render_generator_modal(ctx, &pal);
         self.render_tour_overlay(ctx, &pal);
 
         if has_hovered_files {
@@ -12380,5 +13392,149 @@ mod tests {
 
         // Render a frame after closing Hub (verifies Load Base + Tour overlay paths).
         let _ = app.render_frame_for_test(&ctx);
+    }
+
+    #[test]
+    fn procedural_generator_and_contextual_f1_docs_work() {
+        let mut app = PbrBuddyApp::new_for_test();
+        let ctx = egui::Context::default();
+
+        // 1. Procedural generator modal + apply creates a Base layer with Height/ORM overrides
+        app.show_generator_modal = true;
+        app.generator_opts.pattern = crate::generators::ProceduralPattern::VoronoiStone;
+        app.generator_as_base_layer = true;
+        let _ = app.render_frame_for_test(&ctx);
+
+        let before = app.layers.layers.len();
+        app.apply_procedural_generator();
+        assert_eq!(app.layers.layers.len(), before + 1);
+        let gen_layer = app.layers.selected_layer().unwrap();
+        assert_eq!(gen_layer.kind, LayerKind::Base);
+        let ov = gen_layer.base_overrides.as_ref().expect("procedural base overrides");
+        assert!(ov.height.is_some());
+        assert!(ov.orm.is_some());
+
+        // 2. Contextual F1 opens hovered doc entry directly
+        app.help_ui.hovered_doc_id_this_frame = Some("channel_neural_onnx");
+        let mut raw = egui::RawInput::default();
+        raw.focused = true;
+        raw.events.push(egui::Event::Key {
+            key: Key::F1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(app.show_overview_modal);
+        assert_eq!(app.help_ui.active_doc_id, "channel_neural_onnx");
+
+        // Render a frame with Godot-style Doc Browser open
+        let _ = app.render_frame_for_test(&ctx);
+    }
+
+    #[test]
+    fn height_normal_algorithms_and_neural_runtime_wiring_work() {
+        let mut app = PbrBuddyApp::new_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        app.neural_runtime =
+            crate::neural::NeuralRuntime::with_search_dirs_only(vec![tmp.path().to_path_buf()]);
+
+        app.pbr_options.height_algorithm = crate::types::HeightAlgorithm::Luminance;
+        app.recompute_maps_now();
+        let h_luma = app.cached_maps.height_map.clone();
+
+        app.pbr_options.height_algorithm = crate::types::HeightAlgorithm::MultiScaleRelief;
+        app.recompute_maps_now();
+        let h_msr = app.cached_maps.height_map.clone();
+        assert_ne!(h_luma, h_msr, "MultiScaleRelief must differ from Luminance");
+
+        app.pbr_options.height_algorithm = crate::types::HeightAlgorithm::NormalToHeight;
+        app.recompute_maps_now();
+        let h_n2h = app.cached_maps.height_map.clone();
+        assert_ne!(h_luma, h_n2h, "NormalToHeight must differ from Luminance");
+
+        // Pointing NeuralOnnx at an invalid file must be attempted by neural_runtime and report LoadError
+        let bad_onnx = tmp.path().join("broken.onnx");
+        std::fs::write(&bad_onnx, b"not a valid onnx protobuf").unwrap();
+        app.pbr_options.height_algorithm = crate::types::HeightAlgorithm::NeuralOnnx;
+        app.set_neural_model_path(crate::neural::NeuralModelKind::Height, Some(bad_onnx));
+        assert!(
+            matches!(
+                app.neural_runtime
+                    .last_status(crate::neural::NeuralModelKind::Height),
+                crate::neural::NeuralModelStatus::LoadError(_)
+            ),
+            "NeuralRuntime must actually attempt loading the ONNX model during app recompute, got: {:?}",
+            app.neural_runtime
+                .last_status(crate::neural::NeuralModelKind::Height)
+        );
+        // Graceful fallback still produces a valid finite height map
+        assert_eq!(
+            app.cached_maps.height_map.len(),
+            (app.layers.width * app.layers.height) as usize
+        );
+        assert!(app.cached_maps.height_map.iter().all(|v| v.is_finite()));
+
+        // Render PBR Gen tab with NeuralOnnx selected (verifies Browse/Open/Retry/Clear UI)
+        let ctx = egui::Context::default();
+        app.inspector_tab = InspectorTab::PbrGen;
+        let _ = app.render_frame_for_test(&ctx);
+
+        // Verify manual-only GUI mode + async background dispatch never blocks UI and caches across slider tweaks
+        let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+        if models_dir.join("1x-PBRify_NormalV3.onnx").is_file() {
+            let mut async_app = PbrBuddyApp::new_for_test();
+            async_app.neural_runtime =
+                crate::neural::NeuralRuntime::with_search_dirs_only(vec![models_dir]);
+            async_app.neural_runtime.set_async_mode(true);
+            async_app.neural_runtime.set_manual_only(true);
+            async_app.pbr_options.normal_algorithm = crate::types::NormalAlgorithm::NeuralOnnx;
+
+            // Selecting NeuralOnnx in manual mode must NOT auto-run inference
+            async_app.composite_cache.invalidate();
+            async_app.recompute_maps_now();
+            assert!(!async_app.neural_runtime.is_busy());
+            assert_eq!(async_app.neural_runtime.inference_runs(), 0);
+
+            // Explicit Generate ONNX dispatches asynchronously without blocking UI
+            let t0 = Instant::now();
+            async_app.trigger_neural_generate(crate::neural::NeuralModelKind::Normal);
+            assert!(
+                t0.elapsed().as_millis() < 250,
+                "Async ONNX dispatch should not block UI thread (took {} ms)",
+                t0.elapsed().as_millis()
+            );
+            assert!(async_app.neural_runtime.is_busy());
+
+            // Render a frame while Running to verify both PBR panel & status bar ProgressBars
+            let _ = async_app.render_frame_for_test(&ctx);
+
+            // Wait for background worker to finish
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while async_app.neural_runtime.is_busy() && Instant::now() < deadline {
+                if async_app.neural_runtime.poll_background_jobs() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !async_app.neural_runtime.is_busy(),
+                "Async ONNX job timed out"
+            );
+            assert!(async_app
+                .neural_runtime
+                .has_cached_result(crate::neural::NeuralModelKind::Normal));
+            let runs_after_gen = async_app.neural_runtime.inference_runs();
+
+            // Tweaking normal parameters must reuse sticky cache with ZERO additional ONNX runs
+            async_app.channel_params.normal_strength = 3.5;
+            async_app.channel_params.normal_flip_y = true;
+            async_app.recompute_maps_now();
+            assert_eq!(async_app.neural_runtime.inference_runs(), runs_after_gen);
+            assert!(!async_app.neural_runtime.is_busy());
+        }
     }
 }

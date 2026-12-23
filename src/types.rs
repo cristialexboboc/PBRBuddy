@@ -1444,6 +1444,7 @@ pub enum ExportFormat {
     Png,
     Jpg,
     Bmp,
+    Tga,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -2116,6 +2117,7 @@ pub enum DialogPurpose {
     BatchConvertOutput,
     SaveMaterialPreset,
     LoadMaterialPreset,
+    LoadNeuralOnnx { is_normal: bool },
 }
 
 #[derive(Debug, Clone)]

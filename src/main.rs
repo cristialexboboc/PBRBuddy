@@ -67,6 +67,22 @@ fn build_app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(res) = pbrbuddy::export::try_run_cli_from_args(&cli_args) {
+        match res {
+            Ok(msg) => {
+                if !msg.is_empty() {
+                    println!("{msg}");
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("PBRBuddy CLI error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let startup_file = std::env::args_os().nth(1).map(PathBuf::from);
 
     let native_options = eframe::NativeOptions {

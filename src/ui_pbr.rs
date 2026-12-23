@@ -1,5 +1,8 @@
+use std::path::PathBuf;
+
 use eframe::egui;
 
+use crate::neural::{NeuralModelKind, NeuralModelStatus, NeuralRuntime};
 use crate::presets::MaterialPreset;
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{
@@ -8,6 +11,33 @@ use crate::types::{
     MAX_COLOR_MASK_RULES,
 };
 
+#[derive(Debug, Clone)]
+pub struct NeuralUiSnapshot {
+    pub height_status: NeuralModelStatus,
+    pub normal_status: NeuralModelStatus,
+    pub has_custom_height: bool,
+    pub has_custom_normal: bool,
+    pub has_cached_height: bool,
+    pub has_cached_normal: bool,
+    pub models_dir: PathBuf,
+    pub max_inference_dim: u32,
+}
+
+impl NeuralUiSnapshot {
+    pub fn from_runtime(rt: &NeuralRuntime) -> Self {
+        Self {
+            height_status: rt.probe_status(NeuralModelKind::Height),
+            normal_status: rt.probe_status(NeuralModelKind::Normal),
+            has_custom_height: rt.custom_model_path(NeuralModelKind::Height).is_some(),
+            has_custom_normal: rt.custom_model_path(NeuralModelKind::Normal).is_some(),
+            has_cached_height: rt.has_cached_result(NeuralModelKind::Height),
+            has_cached_normal: rt.has_cached_result(NeuralModelKind::Normal),
+            models_dir: rt.primary_models_dir(),
+            max_inference_dim: rt.config().max_inference_dim,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PbrPanelOutcome {
     pub params_changed: bool,
@@ -15,6 +45,12 @@ pub struct PbrPanelOutcome {
     pub channels_changed: bool,
     pub dragging_slider: bool,
     pub solo_changed: bool,
+    pub browse_neural_model: Option<NeuralModelKind>,
+    pub clear_neural_model: Option<NeuralModelKind>,
+    pub retry_neural_model: Option<NeuralModelKind>,
+    pub bake_neural_to_base: Option<NeuralModelKind>,
+    pub open_models_folder: bool,
+    pub set_neural_dim: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -189,6 +225,198 @@ pub fn render_pbr_gen_tab(
     render_pbr_gen_tab_ex(ui, params, options, mask, None, pal)
 }
 
+fn render_neural_model_panel(
+    ui: &mut egui::Ui,
+    kind: NeuralModelKind,
+    neural: Option<&NeuralUiSnapshot>,
+    pal: &ThemePalette,
+    outcome: &mut PbrPanelOutcome,
+) {
+    vgui_panel_frame(pal, false).show(ui, |ui| {
+        let (status, has_custom, has_cached, models_dir, max_dim) = if let Some(n) = neural {
+            let st = match kind {
+                NeuralModelKind::Height => n.height_status.clone(),
+                NeuralModelKind::Normal => n.normal_status.clone(),
+            };
+            let custom = match kind {
+                NeuralModelKind::Height => n.has_custom_height,
+                NeuralModelKind::Normal => n.has_custom_normal,
+            };
+            let cached = match kind {
+                NeuralModelKind::Height => n.has_cached_height,
+                NeuralModelKind::Normal => n.has_cached_normal,
+            };
+            (st, custom, cached, n.models_dir.clone(), n.max_inference_dim)
+        } else {
+            (
+                NeuralModelStatus::MissingWeights(Vec::new()),
+                false,
+                false,
+                PathBuf::from("models"),
+                256,
+            )
+        };
+
+        let is_running = matches!(status, NeuralModelStatus::Running { .. });
+        match &status {
+            NeuralModelStatus::Ready(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.onnx");
+                if has_cached {
+                    ui.label(
+                        egui::RichText::new(format!("ONNX Cached: {name}"))
+                            .small()
+                            .strong()
+                            .color(pal.ok),
+                    )
+                    .on_hover_text(path.display().to_string());
+                    ui.label(
+                        egui::RichText::new(
+                            "Cached — slider tweaks stay instant. Click Regenerate after editing texture.",
+                        )
+                        .small()
+                        .color(pal.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("ONNX Ready: {name}"))
+                            .small()
+                            .strong()
+                            .color(pal.accent_bright),
+                    )
+                    .on_hover_text(path.display().to_string());
+                    ui.label(
+                        egui::RichText::new(
+                            "Not generated yet (using fast fallback). Click Generate ONNX to run in background.",
+                        )
+                        .small()
+                        .color(pal.text_muted),
+                    );
+                }
+            }
+            NeuralModelStatus::Running {
+                path,
+                stage,
+                fraction,
+                elapsed_secs,
+            } => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.onnx");
+                ui.label(
+                    egui::RichText::new(format!("Running {name}..."))
+                        .small()
+                        .strong()
+                        .color(pal.accent_bright),
+                );
+                ui.add(
+                    egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                        .show_percentage()
+                        .animate(true)
+                        .text(format!("{stage} ({elapsed_secs:.1}s)")),
+                );
+            }
+            NeuralModelStatus::MissingWeights(_) => {
+                let fallback = match kind {
+                    NeuralModelKind::Height => "Multi-Scale Relief",
+                    NeuralModelKind::Normal => "Scharr",
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "No .onnx model loaded (using {fallback} fallback)"
+                    ))
+                    .small()
+                    .strong()
+                    .color(pal.accent_bright),
+                );
+                let hint = match kind {
+                    NeuralModelKind::Height => {
+                        "Pick a local .onnx model (e.g. Depth-Anything-V2-Small, Apache-2.0) or drop it in:"
+                    }
+                    NeuralModelKind::Normal => {
+                        "Pick a local image-to-normal .onnx (e.g. normal.onnx) or drop it in:"
+                    }
+                };
+                ui.label(egui::RichText::new(hint).small().color(pal.text_muted));
+                ui.label(
+                    egui::RichText::new(models_dir.display().to_string())
+                        .small()
+                        .monospace()
+                        .color(pal.text_main),
+                );
+            }
+            NeuralModelStatus::LoadError(err) => {
+                ui.label(
+                    egui::RichText::new(format!("ONNX Error: {err}"))
+                        .small()
+                        .strong()
+                        .color(pal.danger),
+                );
+                ui.label(
+                    egui::RichText::new("Falling back to procedural derivation until fixed.")
+                        .small()
+                        .color(pal.text_muted),
+                );
+            }
+        }
+
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            let gen_lbl = if is_running {
+                "Running..."
+            } else if has_cached {
+                "Regenerate"
+            } else {
+                "Generate ONNX"
+            };
+            if ui
+                .add_enabled(!is_running, egui::Button::new(gen_lbl))
+                .on_hover_text("Run ONNX neural inference in the background and cache the result")
+                .clicked()
+            {
+                outcome.retry_neural_model = Some(kind);
+            }
+            if has_cached && !is_running {
+                if vgui_button(ui, "Bake to Base", false, pal)
+                    .on_hover_text(
+                        "Save this cached ONNX map into Base layer overrides so it persists inside .pbrb",
+                    )
+                    .clicked()
+                {
+                    outcome.bake_neural_to_base = Some(kind);
+                }
+            }
+            if vgui_button(ui, "Browse .onnx...", false, pal).clicked() {
+                outcome.browse_neural_model = Some(kind);
+            }
+            if vgui_button(ui, "Open models/", false, pal)
+                .on_hover_text(format!("Open {}", models_dir.display()))
+                .clicked()
+            {
+                outcome.open_models_folder = true;
+            }
+            if has_custom && vgui_button(ui, "Clear", false, pal).clicked() {
+                outcome.clear_neural_model = Some(kind);
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Speed/Size:").small().color(pal.text_muted));
+            for (dim, lbl) in [(128u32, "128px Fast"), (256u32, "256px Bal"), (512u32, "512px Sharp")] {
+                if vgui_button(ui, lbl, max_dim == dim, pal)
+                    .on_hover_text("Max resolution fed to the ONNX neural network (upscaled smoothly to canvas)")
+                    .clicked()
+                {
+                    outcome.set_neural_dim = Some(dim);
+                }
+            }
+        });
+    });
+}
+
 /// Extended version of `render_pbr_gen_tab` that also exposes per-channel `[Solo]` buttons
 /// bound to `solo` and per-channel `[R]` reset buttons + right-click slider resets.
 pub fn render_pbr_gen_tab_ex(
@@ -196,7 +424,19 @@ pub fn render_pbr_gen_tab_ex(
     params: &mut ChannelParams,
     options: &mut PbrGeneratorOptions,
     mask: &mut ChannelMask,
+    solo: Option<&mut ChannelId>,
+    pal: &ThemePalette,
+) -> PbrPanelOutcome {
+    render_pbr_gen_tab_ex_with_neural(ui, params, options, mask, solo, None, pal)
+}
+
+pub fn render_pbr_gen_tab_ex_with_neural(
+    ui: &mut egui::Ui,
+    params: &mut ChannelParams,
+    options: &mut PbrGeneratorOptions,
+    mask: &mut ChannelMask,
     mut solo: Option<&mut ChannelId>,
+    neural: Option<&NeuralUiSnapshot>,
     pal: &ThemePalette,
 ) -> PbrPanelOutcome {
     let mut outcome = PbrPanelOutcome::default();
@@ -355,13 +595,7 @@ pub fn render_pbr_gen_tab_ex(
                     });
             });
             if options.height_algorithm == HeightAlgorithm::NeuralOnnx {
-                ui.label(
-                    egui::RichText::new(
-                        "2D image-to-height ONNX (recommended: Depth-Anything-V2-Small, Apache-2.0, in models/). Falls back to Multi-Scale Relief if absent.",
-                    )
-                    .small()
-                    .color(pal.text_muted),
-                );
+                render_neural_model_panel(ui, NeuralModelKind::Height, neural, pal, &mut outcome);
             }
             slider_f32(
                 ui,
@@ -532,13 +766,7 @@ pub fn render_pbr_gen_tab_ex(
                     });
             });
             if options.normal_algorithm == NormalAlgorithm::NeuralOnnx {
-                ui.label(
-                    egui::RichText::new(
-                        "2D image-to-normal ONNX in models/ (falls back to Scharr if absent).",
-                    )
-                    .small()
-                    .color(pal.text_muted),
-                );
+                render_neural_model_panel(ui, NeuralModelKind::Normal, neural, pal, &mut outcome);
             }
             outcome.params_changed |= ui
                 .checkbox(&mut params.normal_flip_y, "Flip Y (DX)")
@@ -1061,6 +1289,35 @@ pub fn render_pbr_gen_tab_with_rules_ex(
     solo: Option<&mut ChannelId>,
     pal: &ThemePalette,
 ) -> PbrRulesPanelOutcome {
+    render_pbr_gen_tab_with_rules_and_neural(
+        ui,
+        params,
+        options,
+        mask,
+        rules,
+        presets,
+        ui_state,
+        picking_rule_idx,
+        solo,
+        None,
+        pal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_pbr_gen_tab_with_rules_and_neural(
+    ui: &mut egui::Ui,
+    params: &mut ChannelParams,
+    options: &mut PbrGeneratorOptions,
+    mask: &mut ChannelMask,
+    rules: &mut Vec<ColorMaskRule>,
+    presets: &[MaterialPreset],
+    ui_state: &mut PbrRulesUiState,
+    picking_rule_idx: Option<usize>,
+    solo: Option<&mut ChannelId>,
+    neural: Option<&NeuralUiSnapshot>,
+    pal: &ThemePalette,
+) -> PbrRulesPanelOutcome {
     let mut outcome = PbrRulesPanelOutcome::default();
 
     // 1. Material Presets
@@ -1344,7 +1601,7 @@ pub fn render_pbr_gen_tab_with_rules_ex(
     ui.add_space(4.0);
 
     // 3. Standard PBR generator controls
-    outcome.base = render_pbr_gen_tab_ex(ui, params, options, mask, solo, pal);
+    outcome.base = render_pbr_gen_tab_ex_with_neural(ui, params, options, mask, solo, neural, pal);
 
     outcome
 }

@@ -2,6 +2,7 @@ pub mod app;
 pub mod brushes;
 pub mod camera;
 pub mod controls;
+pub mod docs;
 pub mod export;
 pub mod export_templates;
 pub mod filters;

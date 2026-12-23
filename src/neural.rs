@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, UNIX_EPOCH};
 
 use tract_onnx::prelude::*;
 use tract_onnx::tract_hir::infer::Factoid;
@@ -14,9 +15,15 @@ pub enum NeuralModelKind {
     Normal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NeuralModelStatus {
     Ready(PathBuf),
+    Running {
+        path: PathBuf,
+        stage: String,
+        fraction: f32,
+        elapsed_secs: f32,
+    },
     MissingWeights(Vec<PathBuf>),
     LoadError(String),
 }
@@ -24,23 +31,23 @@ pub enum NeuralModelStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NeuralInferenceConfig {
     /// Downsample inputs whose `max(W, H)` exceeds this cap before inference.
-    /// Default: `512`. Set to `0` to run full-resolution tiled inference.
+    /// Default: `256`. Set to `0` to run full-resolution tiled inference.
     pub max_inference_dim: u32,
-    /// Maximum tile dimension before overlapping tiled inference is used. Default: `512`.
+    /// Maximum tile dimension before overlapping tiled inference is used. Default: `128`.
     pub tile_size: u32,
-    /// Overlap in pixels between adjacent tiles for raised-cosine feathering. Default: `32`.
+    /// Overlap in pixels between adjacent tiles for raised-cosine feathering. Default: `16`.
     pub tile_overlap: u32,
-    /// Circular border padding (pixels) when `seamless == true`. Default: `16`.
+    /// Circular border padding (pixels) when `seamless == true`. Default: `8`.
     pub seamless_pad: u32,
 }
 
 impl Default for NeuralInferenceConfig {
     fn default() -> Self {
         Self {
-            max_inference_dim: 512,
-            tile_size: 512,
-            tile_overlap: 32,
-            seamless_pad: 16,
+            max_inference_dim: 256,
+            tile_size: 128,
+            tile_overlap: 16,
+            seamless_pad: 8,
         }
     }
 }
@@ -49,8 +56,11 @@ const HEIGHT_MODEL_CANDIDATES: &[&str] = &[
     "height.onnx",
     "1x-PBRify_Height.onnx",
     "depth_anything_v2_vits.onnx",
+    "depth_anything_v2_small.onnx",
     "depth-anything-v2-small.onnx",
     "midas_v21_small_256.onnx",
+    "model.onnx",
+    "model_quantized.onnx",
 ];
 
 const NORMAL_MODEL_CANDIDATES: &[&str] = &["normal.onnx", "1x-PBRify_NormalV3.onnx"];
@@ -98,20 +108,24 @@ pub fn resolve_model_search_dirs(
     dirs
 }
 
-/// Resolve default model search directories from process environment and executable location.
+/// Resolve default model search directories from process environment, executable location, and CWD.
 pub fn default_model_search_dirs() -> Vec<PathBuf> {
     let appdata = std::env::var_os("APPDATA");
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(Path::parent);
-    resolve_model_search_dirs(
+    let mut dirs = resolve_model_search_dirs(
         None,
         appdata.as_deref(),
         xdg_config.as_deref(),
         home.as_deref(),
         exe_dir,
-    )
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_dir(&mut dirs, cwd.join("models"));
+    }
+    dirs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -205,9 +219,23 @@ struct LoadedOnnxSession {
     mtime_nanos: u128,
     inf_model: InferenceModel,
     layout: TensorLayout,
+    use_imagenet_norm: bool,
     fixed_hw: Option<(u32, u32)>,
     symbolic_plan: Option<Arc<TypedRunnableModel>>,
     specialized_plans: HashMap<(u32, u32), Arc<TypedRunnableModel>>,
+}
+
+fn should_use_imagenet_norm(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.contains("depth_anything")
+        || name.contains("depth-anything")
+        || name.contains("depthanything")
+        || name.contains("midas")
+        || name.contains("dpt")
 }
 
 impl LoadedOnnxSession {
@@ -279,28 +307,61 @@ impl LoadedOnnxSession {
             }
         }
 
+        let use_imagenet_norm = should_use_imagenet_norm(path);
         Ok(Self {
             path: path.to_path_buf(),
             file_len,
             mtime_nanos,
             inf_model,
             layout,
+            use_imagenet_norm,
             fixed_hw,
             symbolic_plan,
             specialized_plans,
         })
     }
 
-    fn plan_for(&mut self, run_h: u32, run_w: u32) -> Result<Arc<TypedRunnableModel>, String> {
+    fn plan_for_or_fallback(
+        &mut self,
+        req_h: u32,
+        req_w: u32,
+    ) -> Result<(u32, u32, Arc<TypedRunnableModel>), String> {
         if let Some(ref sym) = self.symbolic_plan {
-            return Ok(Arc::clone(sym));
+            return Ok((req_h, req_w, Arc::clone(sym)));
         }
-        if let Some(plan) = self.specialized_plans.get(&(run_h, run_w)) {
-            return Ok(Arc::clone(plan));
+        if let Some((fh, fw)) = self.fixed_hw {
+            if let Some(plan) = self.specialized_plans.get(&(fh, fw)) {
+                return Ok((fh, fw, Arc::clone(plan)));
+            }
+            let plan = compile_specialized_plan(&self.inf_model, self.layout, fh, fw)?;
+            self.specialized_plans.insert((fh, fw), Arc::clone(&plan));
+            return Ok((fh, fw, plan));
         }
-        let plan = compile_specialized_plan(&self.inf_model, self.layout, run_h, run_w)?;
-        self.specialized_plans.insert((run_h, run_w), Arc::clone(&plan));
-        Ok(plan)
+        if let Some(plan) = self.specialized_plans.get(&(req_h, req_w)) {
+            return Ok((req_h, req_w, Arc::clone(plan)));
+        }
+        match compile_specialized_plan(&self.inf_model, self.layout, req_h, req_w) {
+            Ok(plan) => {
+                self.specialized_plans
+                    .insert((req_h, req_w), Arc::clone(&plan));
+                Ok((req_h, req_w, plan))
+            }
+            Err(primary_err) => {
+                // Retry common ViT / Depth-Anything (multiple-of-14) and MiDaS fixed shapes
+                for (fh, fw) in [(252u32, 252u32), (518, 518), (256, 256), (384, 384)] {
+                    if fh == req_h && fw == req_w {
+                        continue;
+                    }
+                    if let Ok(plan) = compile_specialized_plan(&self.inf_model, self.layout, fh, fw)
+                    {
+                        self.fixed_hw = Some((fh, fw));
+                        self.specialized_plans.insert((fh, fw), Arc::clone(&plan));
+                        return Ok((fh, fw, plan));
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
     fn run_tile(
@@ -310,19 +371,24 @@ impl LoadedOnnxSession {
         tile_h: u32,
         expected_channels: usize,
     ) -> Result<Vec<f32>, String> {
-        let (run_h, run_w, input_rgb) = if let Some((fh, fw)) = self.fixed_hw {
-            if fh != tile_h || fw != tile_w {
-                (
-                    fh,
-                    fw,
-                    resample_rgb_bilinear(rgb, tile_w, tile_h, fw, fh, false),
-                )
-            } else {
-                (tile_h, tile_w, rgb.to_vec())
-            }
+        let req_h = self.fixed_hw.map_or(tile_h, |(fh, _)| fh);
+        let req_w = self.fixed_hw.map_or(tile_w, |(_, fw)| fw);
+        let (run_h, run_w, plan) = self.plan_for_or_fallback(req_h, req_w)?;
+
+        let mut input_rgb = if run_h != tile_h || run_w != tile_w {
+            resample_rgb_bilinear(rgb, tile_w, tile_h, run_w, run_h, false)
         } else {
-            (tile_h, tile_w, rgb.to_vec())
+            rgb.to_vec()
         };
+        if self.use_imagenet_norm {
+            const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+            const STD: [f32; 3] = [0.229, 0.224, 0.225];
+            for px in input_rgb.chunks_exact_mut(3) {
+                px[0] = (px[0] - MEAN[0]) / STD[0];
+                px[1] = (px[1] - MEAN[1]) / STD[1];
+                px[2] = (px[2] - MEAN[2]) / STD[2];
+            }
+        }
 
         let rw = run_w as usize;
         let rh = run_h as usize;
@@ -342,7 +408,6 @@ impl LoadedOnnxSession {
                 .map_err(|e| format!("Failed to construct NHWC tensor: {e}"))?,
         };
 
-        let plan = self.plan_for(run_h, run_w)?;
         let result = plan
             .run(tvec!(tensor.into()))
             .map_err(|e| format!("ONNX inference execution failed: {e}"))?;
@@ -472,13 +537,48 @@ fn extract_output_channels(
     }
 }
 
+#[derive(Debug, Clone)]
+struct NeuralJobProgress {
+    stage: String,
+    fraction: f32,
+    started_at: Instant,
+}
+
+struct AsyncJobOutput {
+    key: NeuralCacheKey,
+    path: PathBuf,
+    result: Result<(Option<Vec<f32>>, Option<Vec<[f32; 3]>>), String>,
+}
+
+struct AsyncNeuralJob {
+    key: NeuralCacheKey,
+    path: PathBuf,
+    progress: Arc<Mutex<NeuralJobProgress>>,
+    rx: Receiver<AsyncJobOutput>,
+}
+
+#[derive(Debug, Clone)]
+struct StickyNeuralResult {
+    width: u32,
+    height: u32,
+    path: PathBuf,
+    height_map: Option<Vec<f32>>,
+    normal_map: Option<Vec<[f32; 3]>>,
+}
+
 pub struct NeuralRuntime {
     search_dirs: Vec<PathBuf>,
     custom_height_model: Option<PathBuf>,
     custom_normal_model: Option<PathBuf>,
     config: NeuralInferenceConfig,
+    async_mode: bool,
+    manual_only: bool,
     height_session: Option<LoadedOnnxSession>,
     normal_session: Option<LoadedOnnxSession>,
+    active_height_job: Option<AsyncNeuralJob>,
+    active_normal_job: Option<AsyncNeuralJob>,
+    sticky_height: Option<StickyNeuralResult>,
+    sticky_normal: Option<StickyNeuralResult>,
     last_height_status: NeuralModelStatus,
     last_normal_status: NeuralModelStatus,
     cache: NeuralMapCache,
@@ -492,23 +592,94 @@ impl Default for NeuralRuntime {
 }
 
 impl NeuralRuntime {
+    /// Creates a GUI-ready runtime (non-blocking background worker + manual-trigger sticky cache).
     pub fn new() -> Self {
-        Self::with_search_dirs_only(default_model_search_dirs())
+        let mut rt = Self::with_search_dirs_only(default_model_search_dirs());
+        rt.async_mode = true;
+        rt.manual_only = true;
+        rt
     }
 
-    /// Create an isolated `NeuralRuntime` scanning only `dirs` (never touches host config dirs).
+    /// Create an isolated `NeuralRuntime` scanning only `dirs` (synchronous & auto-infer by default for tests/CLI).
     pub fn with_search_dirs_only(dirs: Vec<PathBuf>) -> Self {
         Self {
             search_dirs: dirs.clone(),
             custom_height_model: None,
             custom_normal_model: None,
             config: NeuralInferenceConfig::default(),
+            async_mode: false,
+            manual_only: false,
             height_session: None,
             normal_session: None,
+            active_height_job: None,
+            active_normal_job: None,
+            sticky_height: None,
+            sticky_normal: None,
             last_height_status: NeuralModelStatus::MissingWeights(dirs.clone()),
             last_normal_status: NeuralModelStatus::MissingWeights(dirs),
             cache: NeuralMapCache::new(),
             inference_runs: 0,
+        }
+    }
+
+    pub fn set_async_mode(&mut self, enabled: bool) {
+        self.async_mode = enabled;
+    }
+
+    pub fn set_manual_only(&mut self, enabled: bool) {
+        self.manual_only = enabled;
+    }
+
+    pub fn is_manual_only(&self) -> bool {
+        self.manual_only
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active_height_job.is_some() || self.active_normal_job.is_some()
+    }
+
+    pub fn has_cached_result(&self, kind: NeuralModelKind) -> bool {
+        match kind {
+            NeuralModelKind::Height => self
+                .sticky_height
+                .as_ref()
+                .is_some_and(|s| s.height_map.is_some()),
+            NeuralModelKind::Normal => self
+                .sticky_normal
+                .as_ref()
+                .is_some_and(|s| s.normal_map.is_some()),
+        }
+    }
+
+    pub fn cached_height_map(&self) -> Option<(&[f32], u32, u32)> {
+        self.sticky_height
+            .as_ref()
+            .and_then(|s| s.height_map.as_deref().map(|h| (h, s.width, s.height)))
+    }
+
+    pub fn cached_normal_map(&self) -> Option<(&[[f32; 3]], u32, u32)> {
+        self.sticky_normal
+            .as_ref()
+            .and_then(|s| s.normal_map.as_deref().map(|n| (n, s.width, s.height)))
+    }
+
+    /// Clears sticky neural maps and cancels any pending jobs (e.g. when loading a different project).
+    pub fn clear_cached_results(&mut self) {
+        self.sticky_height = None;
+        self.sticky_normal = None;
+        self.active_height_job = None;
+        self.active_normal_job = None;
+        self.cache.clear();
+    }
+
+    pub fn set_inference_dim(&mut self, max_dim: u32) {
+        let clamped = max_dim.clamp(64, 1024);
+        if self.config.max_inference_dim != clamped {
+            self.config.max_inference_dim = clamped;
+            self.config.tile_size = clamped.min(128);
+            self.active_height_job = None;
+            self.active_normal_job = None;
+            self.cache.clear();
         }
     }
 
@@ -517,12 +688,240 @@ impl NeuralRuntime {
             NeuralModelKind::Height => {
                 self.custom_height_model = path;
                 self.height_session = None;
+                self.active_height_job = None;
+                self.sticky_height = None;
+                self.last_height_status = match self.discover_model_path(NeuralModelKind::Height) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
             }
             NeuralModelKind::Normal => {
                 self.custom_normal_model = path;
                 self.normal_session = None;
+                self.active_normal_job = None;
+                self.sticky_normal = None;
+                self.last_normal_status = match self.discover_model_path(NeuralModelKind::Normal) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
             }
         }
+        self.cache.clear();
+    }
+
+    pub fn custom_model_path(&self, kind: NeuralModelKind) -> Option<&Path> {
+        match kind {
+            NeuralModelKind::Height => self.custom_height_model.as_deref(),
+            NeuralModelKind::Normal => self.custom_normal_model.as_deref(),
+        }
+    }
+
+    /// Preferred writable `models/` directory (config dir `pbrbuddy/models`, falling back to first search dir).
+    pub fn primary_models_dir(&self) -> PathBuf {
+        if let Some(dir) = self.search_dirs.iter().find(|d| {
+            let s = d.to_string_lossy().to_ascii_lowercase();
+            s.contains("pbrbuddy")
+        }) {
+            return dir.clone();
+        }
+        self.search_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("models"))
+    }
+
+    fn running_status_for_job(job: &AsyncNeuralJob) -> NeuralModelStatus {
+        let (stage, fraction, elapsed_secs) = job
+            .progress
+            .lock()
+            .map(|p| (p.stage.clone(), p.fraction, p.started_at.elapsed().as_secs_f32()))
+            .unwrap_or_else(|_| ("Running ONNX...".to_string(), 0.5, 0.0));
+        NeuralModelStatus::Running {
+            path: job.path.clone(),
+            stage,
+            fraction,
+            elapsed_secs,
+        }
+    }
+
+    /// Live status for UI display: reports `Running` while a background job is active,
+    /// preserves `LoadError` if loading failed, otherwise probes `discover_model_path`.
+    pub fn probe_status(&self, kind: NeuralModelKind) -> NeuralModelStatus {
+        let job_opt = match kind {
+            NeuralModelKind::Height => self.active_height_job.as_ref(),
+            NeuralModelKind::Normal => self.active_normal_job.as_ref(),
+        };
+        if let Some(job) = job_opt {
+            return Self::running_status_for_job(job);
+        }
+        let last = self.last_status(kind);
+        if matches!(last, NeuralModelStatus::LoadError(_)) {
+            return last.clone();
+        }
+        match self.discover_model_path(kind) {
+            Ok(p) => NeuralModelStatus::Ready(p),
+            Err(st) => st,
+        }
+    }
+
+    /// Polls any in-flight background ONNX jobs. Returns `true` if any job finished this frame
+    /// (meaning PBR maps should be recomputed from the freshly populated neural cache).
+    pub fn poll_background_jobs(&mut self) -> bool {
+        let mut any_finished = false;
+        for kind in [NeuralModelKind::Height, NeuralModelKind::Normal] {
+            let job_slot = match kind {
+                NeuralModelKind::Height => &mut self.active_height_job,
+                NeuralModelKind::Normal => &mut self.active_normal_job,
+            };
+            let Some(job) = job_slot.as_ref() else {
+                continue;
+            };
+            match job.rx.try_recv() {
+                Ok(done) => {
+                    *job_slot = None;
+                    let status = match done.result {
+                        Ok((h_out, n_out)) => {
+                            let st = NeuralModelStatus::Ready(done.path.clone());
+                            let sticky = StickyNeuralResult {
+                                width: done.key.width,
+                                height: done.key.height,
+                                path: done.path,
+                                height_map: h_out.clone(),
+                                normal_map: n_out.clone(),
+                            };
+                            match kind {
+                                NeuralModelKind::Height => self.sticky_height = Some(sticky),
+                                NeuralModelKind::Normal => self.sticky_normal = Some(sticky),
+                            }
+                            self.cache.insert(
+                                done.key,
+                                CachedNeuralEntry {
+                                    height: h_out,
+                                    normal: n_out,
+                                    status: st.clone(),
+                                    last_used: 0,
+                                },
+                            );
+                            st
+                        }
+                        Err(err) => NeuralModelStatus::LoadError(err),
+                    };
+                    match kind {
+                        NeuralModelKind::Height => self.last_height_status = status,
+                        NeuralModelKind::Normal => self.last_normal_status = status,
+                    }
+                    any_finished = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    let running = Self::running_status_for_job(job);
+                    match kind {
+                        NeuralModelKind::Height => self.last_height_status = running,
+                        NeuralModelKind::Normal => self.last_normal_status = running,
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *job_slot = None;
+                    let st = NeuralModelStatus::LoadError(
+                        "ONNX worker thread stopped unexpectedly".to_string(),
+                    );
+                    match kind {
+                        NeuralModelKind::Height => self.last_height_status = st,
+                        NeuralModelKind::Normal => self.last_normal_status = st,
+                    }
+                    any_finished = true;
+                }
+            }
+        }
+        any_finished
+    }
+
+    pub fn reset_status_and_retry(&mut self, kind: NeuralModelKind) {
+        match kind {
+            NeuralModelKind::Height => {
+                self.height_session = None;
+                self.active_height_job = None;
+                self.sticky_height = None;
+                self.last_height_status = match self.discover_model_path(NeuralModelKind::Height) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
+            }
+            NeuralModelKind::Normal => {
+                self.normal_session = None;
+                self.active_normal_job = None;
+                self.sticky_normal = None;
+                self.last_normal_status = match self.discover_model_path(NeuralModelKind::Normal) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
+            }
+        }
+        self.cache.clear();
+    }
+
+    /// Explicitly starts (or re-runs) ONNX inference for `kind` on `diffuse_rgba`.
+    /// When `async_mode == true`, returns immediately with `NeuralModelStatus::Running`
+    /// while the background worker computes and caches the sticky map.
+    pub fn trigger_manual_inference(
+        &mut self,
+        kind: NeuralModelKind,
+        diffuse_rgba: &[u8],
+        width: u32,
+        height: u32,
+        seamless: bool,
+    ) -> NeuralModelStatus {
+        if width == 0 || height == 0 {
+            return NeuralModelStatus::LoadError("Cannot run ONNX on empty canvas".to_string());
+        }
+        match kind {
+            NeuralModelKind::Height => {
+                self.active_height_job = None;
+                self.sticky_height = None;
+                self.last_height_status = match self.discover_model_path(NeuralModelKind::Height) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
+            }
+            NeuralModelKind::Normal => {
+                self.active_normal_job = None;
+                self.sticky_normal = None;
+                self.last_normal_status = match self.discover_model_path(NeuralModelKind::Normal) {
+                    Ok(p) => NeuralModelStatus::Ready(p),
+                    Err(st) => st,
+                };
+            }
+        }
+        self.cache.clear();
+        let prev_manual = self.manual_only;
+        self.manual_only = false;
+        let input_hash = fnv1a_input_hash(diffuse_rgba, width, height);
+        let (h_opt, n_opt, status) = infer_single_kind(
+            self,
+            kind,
+            input_hash,
+            None,
+            diffuse_rgba,
+            width,
+            height,
+            seamless,
+        );
+        self.manual_only = prev_manual;
+        if let NeuralModelStatus::Ready(ref path) = status {
+            if h_opt.is_some() || n_opt.is_some() {
+                let sticky = StickyNeuralResult {
+                    width,
+                    height,
+                    path: path.clone(),
+                    height_map: h_opt,
+                    normal_map: n_opt,
+                };
+                match kind {
+                    NeuralModelKind::Height => self.sticky_height = Some(sticky),
+                    NeuralModelKind::Normal => self.sticky_normal = Some(sticky),
+                }
+            }
+        }
+        status
     }
 
     pub fn set_config(&mut self, config: NeuralInferenceConfig) {
@@ -878,6 +1277,19 @@ fn raised_cosine_weight_1d(
     w.max(1e-4)
 }
 
+fn update_progress(
+    progress: Option<&Arc<Mutex<NeuralJobProgress>>>,
+    stage: impl Into<String>,
+    fraction: f32,
+) {
+    if let Some(p) = progress {
+        if let Ok(mut guard) = p.lock() {
+            guard.stage = stage.into();
+            guard.fraction = fraction.clamp(0.0, 1.0);
+        }
+    }
+}
+
 fn execute_tiled_inference(
     session: &mut LoadedOnnxSession,
     rgb: &[f32],
@@ -886,6 +1298,7 @@ fn execute_tiled_inference(
     seamless: bool,
     config: NeuralInferenceConfig,
     expected_channels: usize,
+    progress: Option<&Arc<Mutex<NeuralJobProgress>>>,
 ) -> Result<Vec<f32>, String> {
     let (proc_rgb, pw, ph) = downsample_rgb_box(rgb, width, height, config.max_inference_dim);
     let tile_cap = config.tile_size.max(8) as usize;
@@ -900,6 +1313,7 @@ fn execute_tiled_inference(
     };
 
     let stitched = if pw_u <= tile_cap && ph_u <= tile_cap {
+        update_progress(progress, format!("Running ONNX ({pw}x{ph})..."), 0.40);
         if pad > 0 {
             let patch_w = pw + 2 * pad as u32;
             let patch_h = ph + 2 * pad as u32;
@@ -914,6 +1328,7 @@ fn execute_tiled_inference(
                 true,
             );
             let padded_out = session.run_tile(&padded_in, patch_w, patch_h, expected_channels)?;
+            update_progress(progress, "Finalizing map...", 0.92);
             let mut cropped = vec![0.0f32; pw_u * ph_u * expected_channels];
             let pwu = patch_w as usize;
             for y in 0..ph_u {
@@ -926,19 +1341,29 @@ fn execute_tiled_inference(
             }
             cropped
         } else {
-            session.run_tile(&proc_rgb, pw, ph, expected_channels)?
+            let out = session.run_tile(&proc_rgb, pw, ph, expected_channels)?;
+            update_progress(progress, "Finalizing map...", 0.92);
+            out
         }
     } else {
         let (tw, x_starts) = axis_tiles(pw_u, tile_cap, overlap, seamless);
         let (th, y_starts) = axis_tiles(ph_u, tile_cap, overlap, seamless);
         let pad_x = if seamless { pad } else { 0 };
         let pad_y = if seamless { pad } else { 0 };
+        let total_tiles = (y_starts.len() * x_starts.len()).max(1);
+        let mut tile_done = 0usize;
 
         let mut accum = vec![0.0f32; pw_u * ph_u * expected_channels];
         let mut w_sum = vec![0.0f32; pw_u * ph_u];
 
         for (yi, &y0) in y_starts.iter().enumerate() {
             for (xi, &x0) in x_starts.iter().enumerate() {
+                let frac_before = 0.25 + 0.68 * (tile_done as f32 / total_tiles as f32);
+                update_progress(
+                    progress,
+                    format!("Running tile {}/{} ({pw}x{ph})...", tile_done + 1, total_tiles),
+                    frac_before,
+                );
                 let patch_w = (tw + 2 * pad_x) as u32;
                 let patch_h = (th + 2 * pad_y) as u32;
                 let patch_in = extract_padded_rgb_patch(
@@ -953,6 +1378,7 @@ fn execute_tiled_inference(
                 );
                 let patch_out =
                     session.run_tile(&patch_in, patch_w, patch_h, expected_channels)?;
+                tile_done += 1;
                 let pwu = patch_w as usize;
 
                 for ly in 0..th {
@@ -1116,6 +1542,231 @@ fn infer_single_kind(
     height: u32,
     seamless: bool,
 ) -> (Option<Vec<f32>>, Option<Vec<[f32; 3]>>, NeuralModelStatus) {
+    // Manual-only GUI mode: NEVER auto-run ONNX on slider tweaks, painting, or project load.
+    // Return the sticky cached neural result if present (resampling smoothly if dimensions differ),
+    // otherwise fall back cleanly until the user clicks "Generate ONNX" / "Regenerate".
+    if runtime.manual_only {
+        let sticky_opt = match kind {
+            NeuralModelKind::Height => runtime.sticky_height.as_ref(),
+            NeuralModelKind::Normal => runtime.sticky_normal.as_ref(),
+        };
+        if let Some(sticky) = sticky_opt {
+            let st = NeuralModelStatus::Ready(sticky.path.clone());
+            let h_out = sticky.height_map.as_ref().map(|h| {
+                if sticky.width == width && sticky.height == height {
+                    h.clone()
+                } else {
+                    resample_channels_bilinear(h, sticky.width, sticky.height, width, height, 1, seamless)
+                }
+            });
+            let n_out = sticky.normal_map.as_ref().map(|n| {
+                if sticky.width == width && sticky.height == height {
+                    n.clone()
+                } else {
+                    let mut flat = Vec::with_capacity(n.len() * 3);
+                    for v in n {
+                        flat.extend_from_slice(v);
+                    }
+                    let res = resample_channels_bilinear(
+                        &flat,
+                        sticky.width,
+                        sticky.height,
+                        width,
+                        height,
+                        3,
+                        seamless,
+                    );
+                    res.chunks_exact(3)
+                        .map(|c| {
+                            let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                            if len > 1e-6 && len.is_finite() {
+                                [c[0] / len, c[1] / len, c[2] / len]
+                            } else {
+                                [0.0, 0.0, 1.0]
+                            }
+                        })
+                        .collect()
+                }
+            });
+            return (h_out, n_out, st);
+        }
+        return (None, None, runtime.probe_status(kind));
+    }
+
+    // Non-blocking async GUI path: check cache first, otherwise run ONNX on a background thread.
+    if runtime.async_mode {
+        let model_path = match runtime.discover_model_path(kind) {
+            Ok(p) => p,
+            Err(status) => {
+                match kind {
+                    NeuralModelKind::Height => runtime.last_height_status = status.clone(),
+                    NeuralModelKind::Normal => runtime.last_normal_status = status.clone(),
+                }
+                return (None, None, status);
+            }
+        };
+        let meta = match std::fs::metadata(&model_path) {
+            Ok(m) => m,
+            Err(e) => {
+                let status = NeuralModelStatus::LoadError(format!(
+                    "Metadata error for {}: {e}",
+                    model_path.display()
+                ));
+                match kind {
+                    NeuralModelKind::Height => runtime.last_height_status = status.clone(),
+                    NeuralModelKind::Normal => runtime.last_normal_status = status.clone(),
+                }
+                return (None, None, status);
+            }
+        };
+        let model_len = meta.len();
+        let model_mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let cfg = runtime.config;
+        let key = NeuralCacheKey {
+            input_hash,
+            kind,
+            model_path: model_path.clone(),
+            model_len,
+            model_mtime_nanos,
+            width,
+            height,
+            seamless,
+            max_inference_dim: cfg.max_inference_dim,
+            tile_size: cfg.tile_size,
+            tile_overlap: cfg.tile_overlap,
+            seamless_pad: cfg.seamless_pad,
+        };
+
+        if let Some(cached) = runtime.cache.get(&key) {
+            match kind {
+                NeuralModelKind::Height => runtime.last_height_status = cached.status.clone(),
+                NeuralModelKind::Normal => runtime.last_normal_status = cached.status.clone(),
+            }
+            return (cached.height, cached.normal, cached.status);
+        }
+
+        // If an identical job is already running in the background, don't re-spawn it.
+        let existing_match = match kind {
+            NeuralModelKind::Height => runtime
+                .active_height_job
+                .as_ref()
+                .filter(|j| j.key == key)
+                .map(NeuralRuntime::running_status_for_job),
+            NeuralModelKind::Normal => runtime
+                .active_normal_job
+                .as_ref()
+                .filter(|j| j.key == key)
+                .map(NeuralRuntime::running_status_for_job),
+        };
+        if let Some(running) = existing_match {
+            match kind {
+                NeuralModelKind::Height => runtime.last_height_status = running.clone(),
+                NeuralModelKind::Normal => runtime.last_normal_status = running.clone(),
+            }
+            return (None, None, running);
+        }
+
+        // Do not auto-retry infinitely on a broken model until the user changes model or clicks Retry.
+        if matches!(runtime.last_status(kind), NeuralModelStatus::LoadError(_)) {
+            return (None, None, runtime.last_status(kind).clone());
+        }
+
+        let rgb_owned: Vec<f32> = match rgb_opt {
+            Some(r) => r.to_vec(),
+            None => rgba_to_unit_rgb_f32(diffuse_rgba, width, height),
+        };
+        let expected_channels = match kind {
+            NeuralModelKind::Height => 1,
+            NeuralModelKind::Normal => 3,
+        };
+        let progress = Arc::new(Mutex::new(NeuralJobProgress {
+            stage: "Loading ONNX model...".to_string(),
+            fraction: 0.08,
+            started_at: Instant::now(),
+        }));
+        let progress_worker = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        let path_worker = model_path.clone();
+        let key_worker = key.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("pbrbuddy-onnx".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    update_progress(Some(&progress_worker), "Loading ONNX model...", 0.12);
+                    let mut session =
+                        LoadedOnnxSession::load(&path_worker, model_len, model_mtime_nanos)?;
+                    update_progress(Some(&progress_worker), "Compiling ONNX graph...", 0.24);
+                    let raw = execute_tiled_inference(
+                        &mut session,
+                        &rgb_owned,
+                        width,
+                        height,
+                        seamless,
+                        cfg,
+                        expected_channels,
+                        Some(&progress_worker),
+                    )?;
+                    update_progress(Some(&progress_worker), "Done", 1.0);
+                    let out = match kind {
+                        NeuralModelKind::Height => (Some(normalize_height_output(&raw)), None),
+                        NeuralModelKind::Normal => (None, Some(decode_normal_output(&raw))),
+                    };
+                    Ok(out)
+                }));
+                let result = match run_res {
+                    Ok(r) => r,
+                    Err(_) => Err("ONNX runtime panicked while executing model".to_string()),
+                };
+                let _ = tx.send(AsyncJobOutput {
+                    key: key_worker,
+                    path: path_worker,
+                    result,
+                });
+            });
+
+        match spawn_res {
+            Ok(_) => {
+                runtime.inference_runs = runtime.inference_runs.wrapping_add(1);
+                let job = AsyncNeuralJob {
+                    key,
+                    path: model_path,
+                    progress,
+                    rx,
+                };
+                let running = NeuralRuntime::running_status_for_job(&job);
+                match kind {
+                    NeuralModelKind::Height => {
+                        runtime.active_height_job = Some(job);
+                        runtime.last_height_status = running.clone();
+                    }
+                    NeuralModelKind::Normal => {
+                        runtime.active_normal_job = Some(job);
+                        runtime.last_normal_status = running.clone();
+                    }
+                }
+                return (None, None, running);
+            }
+            Err(e) => {
+                let status = NeuralModelStatus::LoadError(format!(
+                    "Failed to spawn ONNX worker thread: {e}"
+                ));
+                match kind {
+                    NeuralModelKind::Height => runtime.last_height_status = status.clone(),
+                    NeuralModelKind::Normal => runtime.last_normal_status = status.clone(),
+                }
+                return (None, None, status);
+            }
+        }
+    }
+
     let (model_path, model_len, model_mtime_nanos) = match runtime.ensure_session(kind) {
         Ok(meta) => meta,
         Err(status) => {
@@ -1183,6 +1834,7 @@ fn infer_single_kind(
         seamless,
         cfg,
         expected_channels,
+        None,
     ) {
         Ok(raw) => {
             let status = NeuralModelStatus::Ready(model_path);
@@ -1282,6 +1934,11 @@ fn combine_statuses(statuses: &[NeuralModelStatus]) -> NeuralModelStatus {
             return st.clone();
         }
     }
+    for st in statuses {
+        if let NeuralModelStatus::Running { .. } = st {
+            return st.clone();
+        }
+    }
     let mut missing_paths = Vec::new();
     let mut any_missing = false;
     for st in statuses {
@@ -1303,4 +1960,47 @@ fn combine_statuses(statuses: &[NeuralModelStatus]) -> NeuralModelStatus {
         }
     }
     NeuralModelStatus::MissingWeights(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_pbrify_onnx_models_infer_cleanly() {
+        let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+        let h_path = models_dir.join("1x-PBRify_Height.onnx");
+        let n_path = models_dir.join("1x-PBRify_NormalV3.onnx");
+        if !h_path.is_file() || !n_path.is_file() {
+            return;
+        }
+
+        let mut rt = NeuralRuntime::with_search_dirs_only(vec![models_dir]);
+        let rgba = crate::pbr::generate_sample_crate_texture(16, 16);
+        let t0 = std::time::Instant::now();
+        let (h_opt, n_opt, status) =
+            infer_or_cached_height_normal(&mut rt, &rgba, 16, 16, true, true, true);
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        eprintln!("PBRify 16x16 height+normal status={status:?} in {elapsed_ms:.1} ms");
+
+        assert!(
+            matches!(status, NeuralModelStatus::Ready(_)),
+            "Expected Ready status, got: {status:?}"
+        );
+        let h = h_opt.expect("height output missing");
+        let n = n_opt.expect("normal output missing");
+        assert_eq!(h.len(), 16 * 16);
+        assert_eq!(n.len(), 16 * 16);
+        assert!(h.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+        let h_min = h.iter().copied().fold(f32::INFINITY, f32::min);
+        let h_max = h.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            h_max - h_min > 0.1,
+            "Height map appears flat: min={h_min}, max={h_max}"
+        );
+        assert!(n.iter().all(|v| {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            len.is_finite() && (len - 1.0).abs() < 0.02
+        }));
+    }
 }

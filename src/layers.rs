@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use crate::filters::{apply_extended_filters, apply_retro_filters, resize_rgba};
 use crate::history::{notify_layer_mutated, read_buffer_epochs, read_ptr_epoch};
 use crate::math::{clamp, lerp};
-use crate::pbr::{apply_channel_mask_neutral, derive_pbr_maps_with_rules};
+use crate::pbr::{apply_channel_mask_neutral, derive_pbr_maps_with_context_into};
 use crate::types::{
     BaseChannelOverrides, BaseOverrideChannel, BlendMode, BrushAlpha, BrushTool, ChannelId,
     ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, ExtendedFilterOptions,
@@ -772,6 +772,7 @@ fn derive_base_layer_maps(
     params: &ChannelParams,
     options: &PbrGeneratorOptions,
     rules: &[ColorMaskRule],
+    neural: Option<&mut crate::neural::NeuralRuntime>,
 ) -> PbrMaps {
     let count = (w as usize).saturating_mul(h as usize);
     let fitted_rgba;
@@ -781,8 +782,18 @@ fn derive_base_layer_maps(
         fitted_rgba = fit_rgba_to_size(layer.rgba.clone(), w, h, ResizeFilter::Nearest);
         &fitted_rgba
     };
-    let mut derived =
-        derive_pbr_maps_with_rules(src_rgba, w, h, params, options, &ChannelMask::all(), rules);
+    let mut derived = PbrMaps::neutral(w, h);
+    derive_pbr_maps_with_context_into(
+        src_rgba,
+        w,
+        h,
+        params,
+        options,
+        &ChannelMask::all(),
+        rules,
+        neural,
+        &mut derived,
+    );
     if let Some(ov) = &layer.base_overrides {
         let mut opt = options.clone();
         opt.sanitize_finite();
@@ -940,6 +951,7 @@ fn get_or_derive_base<'a>(
     params_hash: u64,
     options_hash: u64,
     rules_hash: u64,
+    neural: Option<&mut crate::neural::NeuralRuntime>,
 ) -> &'a PbrMaps {
     let layer_sig = layer_cache_key_sig(layer);
     let hit = cache.base_layers.get(&layer.id).is_some_and(|c| {
@@ -951,7 +963,7 @@ fn get_or_derive_base<'a>(
             && c.rules_hash == rules_hash
     });
     if !hit {
-        let maps = derive_base_layer_maps(layer, w, h, params, options, rules);
+        let maps = derive_base_layer_maps(layer, w, h, params, options, rules, neural);
         cache.base_layers.insert(
             layer.id,
             CachedBasePbr {
@@ -2212,7 +2224,7 @@ impl LayerStack {
                     let mut baked = PbrMaps::neutral(w, h);
                     if lower_ref.visible && lower_op > 0.0 {
                         let lower_maps =
-                            derive_base_layer_maps(lower_ref, w, h, params, options, rules);
+                            derive_base_layer_maps(lower_ref, w, h, params, options, rules, None);
                         let has_matching_rgba = lower_ref.rgba.len() == expected_rgba;
                         for i in 0..count {
                             let p = i * 4;
@@ -5124,6 +5136,7 @@ impl LayerStack {
         rules: &[ColorMaskRule],
         rules_hash: u64,
         cache: &mut CompositeCache,
+        mut neural: Option<&mut crate::neural::NeuralRuntime>,
         out: &mut PbrMaps,
     ) {
         let w = self.width;
@@ -5154,6 +5167,7 @@ impl LayerStack {
                         params_hash,
                         options_hash,
                         rules_hash,
+                        neural.as_deref_mut(),
                     );
                     let src_alpha = &layer.rgba;
                     let has_matching_rgba = src_alpha.len() == count * 4;
@@ -5331,7 +5345,8 @@ impl LayerStack {
                             let mut base_settings = settings.clone();
                             base_settings.dither_enabled = false;
                             let base_diffuse = apply_fitted_retro(&base_settings);
-                            let mut base_derived = derive_pbr_maps_with_rules(
+                            let mut base_derived = PbrMaps::neutral(w, h);
+                            derive_pbr_maps_with_context_into(
                                 &base_diffuse,
                                 w,
                                 h,
@@ -5339,10 +5354,13 @@ impl LayerStack {
                                 options,
                                 &layer.channels,
                                 rules,
+                                neural.as_deref_mut(),
+                                &mut base_derived,
                             );
                             if settings.dither_channels.any_enabled() {
                                 let dithered_diffuse = apply_fitted_retro(&settings);
-                                let dithered_derived = derive_pbr_maps_with_rules(
+                                let mut dithered_derived = PbrMaps::neutral(w, h);
+                                derive_pbr_maps_with_context_into(
                                     &dithered_diffuse,
                                     w,
                                     h,
@@ -5350,6 +5368,8 @@ impl LayerStack {
                                     options,
                                     &layer.channels,
                                     rules,
+                                    neural.as_deref_mut(),
+                                    &mut dithered_derived,
                                 );
                                 base_derived.copy_selected_channels_from(
                                     &dithered_derived,
@@ -5359,7 +5379,8 @@ impl LayerStack {
                             base_derived
                         } else {
                             let fitted_diffuse = apply_fitted_retro(&settings);
-                            derive_pbr_maps_with_rules(
+                            let mut out_derived = PbrMaps::neutral(w, h);
+                            derive_pbr_maps_with_context_into(
                                 &fitted_diffuse,
                                 w,
                                 h,
@@ -5367,7 +5388,10 @@ impl LayerStack {
                                 options,
                                 &layer.channels,
                                 rules,
-                            )
+                                neural.as_deref_mut(),
+                                &mut out_derived,
+                            );
+                            out_derived
                         };
                         for i in 0..count {
                             let mask_w = layer
@@ -5424,6 +5448,28 @@ impl LayerStack {
         cache: &mut CompositeCache,
         out: &mut PbrMaps,
     ) {
+        self.composite_with_cache_with_rules_and_neural_into(
+            params,
+            options,
+            material_mask,
+            rules,
+            cache,
+            None,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_with_cache_with_rules_and_neural_into(
+        &self,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        material_mask: &ChannelMask,
+        rules: &[ColorMaskRule],
+        cache: &mut CompositeCache,
+        mut neural: Option<&mut crate::neural::NeuralRuntime>,
+        out: &mut PbrMaps,
+    ) {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 {
@@ -5473,6 +5519,7 @@ impl LayerStack {
                 rules,
                 rules_hash,
                 cache,
+                neural.as_deref_mut(),
                 out,
             );
             let mut lower_maps = cache
@@ -5501,6 +5548,7 @@ impl LayerStack {
             rules,
             rules_hash,
             cache,
+            neural,
             out,
         );
         apply_channel_mask_neutral(out, material_mask);
@@ -5544,15 +5592,40 @@ impl LayerStack {
         cache: &mut CompositeCache,
         out: &mut PbrMaps,
     ) -> [u32; 4] {
+        self.composite_rect_with_rules_and_neural_into(
+            params,
+            options,
+            material_mask,
+            rules,
+            dirty_rect,
+            cache,
+            None,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_rect_with_rules_and_neural_into(
+        &self,
+        params: &ChannelParams,
+        options: &PbrGeneratorOptions,
+        material_mask: &ChannelMask,
+        rules: &[ColorMaskRule],
+        dirty_rect: [u32; 4],
+        cache: &mut CompositeCache,
+        mut neural: Option<&mut crate::neural::NeuralRuntime>,
+        out: &mut PbrMaps,
+    ) -> [u32; 4] {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 {
-            self.composite_with_cache_with_rules_into(
+            self.composite_with_cache_with_rules_and_neural_into(
                 params,
                 options,
                 material_mask,
                 rules,
                 cache,
+                neural,
                 out,
             );
             return [0, 0, 0, 0];
@@ -5598,12 +5671,13 @@ impl LayerStack {
         let rh = dirty_rect[3].min(h - ry);
         if rw == 0 || rh == 0 {
             if !out_valid || !lower_hit {
-                self.composite_with_cache_with_rules_into(
+                self.composite_with_cache_with_rules_and_neural_into(
                     params,
                     options,
                     material_mask,
                     rules,
                     cache,
+                    neural,
                     out,
                 );
                 return [0, 0, w, h];
@@ -5632,12 +5706,13 @@ impl LayerStack {
             || ao_rad > 1
             || (detail_str > 1e-6 && detail_rad > 1)
         {
-            self.composite_with_cache_with_rules_into(
+            self.composite_with_cache_with_rules_and_neural_into(
                 params,
                 options,
                 material_mask,
                 rules,
                 cache,
+                neural,
                 out,
             );
             return [0, 0, w, h];
@@ -5657,6 +5732,7 @@ impl LayerStack {
                     params_hash,
                     options_hash,
                     rules_hash,
+                    neural.as_deref_mut(),
                 );
             }
         }
@@ -6034,6 +6110,7 @@ impl LayerStack {
             &[],
             hash_color_rules(&[]),
             &mut cache,
+            None,
             &mut out,
         );
         out

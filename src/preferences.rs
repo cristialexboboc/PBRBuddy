@@ -77,6 +77,10 @@ pub struct GeneralPreferences {
     pub proxy_preview_threshold: u32,
     /// Set once the first-launch guided tour has been shown.
     pub tour_seen: bool,
+    /// Optional user-selected local `.onnx` model for Height derivation.
+    pub custom_height_onnx_path: Option<PathBuf>,
+    /// Optional user-selected local `.onnx` model for Normal derivation.
+    pub custom_normal_onnx_path: Option<PathBuf>,
 }
 
 impl Default for GeneralPreferences {
@@ -96,6 +100,8 @@ impl Default for GeneralPreferences {
             autosave_interval_secs: 120,
             proxy_preview_threshold: 1024,
             tour_seen: false,
+            custom_height_onnx_path: None,
+            custom_normal_onnx_path: None,
         }
     }
 }

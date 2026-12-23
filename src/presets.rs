@@ -79,7 +79,7 @@ impl MaterialPreset {
     }
 }
 
-/// Returns the 6 built-in PBR material presets.
+/// Returns the 12 built-in PBR material presets.
 pub fn builtin_material_presets() -> Vec<MaterialPreset> {
     let rusted_metal = MaterialPreset {
         name: "Rusted Metal".to_string(),
@@ -256,6 +256,197 @@ pub fn builtin_material_presets() -> Vec<MaterialPreset> {
         channel_mask: ChannelMask::all(),
     };
 
+    let brushed_steel = MaterialPreset {
+        name: "Brushed Steel".to_string(),
+        description: "High-metallic machined steel with crisp micro-normal detail and tight specular response.".to_string(),
+        category: "Metal".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 0.90,
+            normal_strength: 1.50,
+            roughness_base: 0.24,
+            roughness_contrast: 1.15,
+            metallic_threshold: 0.15,
+            metallic_fuzz: 0.10,
+            ao_intensity: 0.55,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.95,
+            roughness_min: 0.12,
+            roughness_max: 0.48,
+            normal_detail_strength: 0.35,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: Vec::new(),
+        channel_mask: ChannelMask::all(),
+    };
+
+    let mossy_stone = MaterialPreset {
+        name: "Mossy Stone".to_string(),
+        description: "Rough masonry stone with deep crevice AO and matte moss overrides on green patches.".to_string(),
+        category: "Masonry".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 1.40,
+            normal_strength: 2.75,
+            roughness_base: 0.78,
+            roughness_contrast: 1.20,
+            ao_intensity: 1.35,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.0,
+            roughness_min: 0.50,
+            roughness_max: 1.0,
+            ao_radius: 4,
+            curvature_strength: 1.15,
+            curvature_roughness_influence: -0.15,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: vec![ColorMaskRule {
+            name: "Moss Override".to_string(),
+            enabled: true,
+            match_space: ColorMatchSpace::HsvRange,
+            target_rgb: [65, 115, 52],
+            tolerance: 26.0,
+            feather: 0.30,
+            min_saturation: 0.20,
+            min_value: 0.10,
+            metallic_override: Some(0.0),
+            roughness_override: Some(0.96),
+            height_override: Some(0.62),
+            emission_override: None,
+            strength: 0.9,
+        }],
+        channel_mask: ChannelMask::all(),
+    };
+
+    let polished_ceramic = MaterialPreset {
+        name: "Polished Ceramic".to_string(),
+        description: "Glazed tile or porcelain with smooth low-roughness faces and sharp grout normal grooves.".to_string(),
+        category: "Surface".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 1.20,
+            normal_strength: 1.90,
+            roughness_base: 0.16,
+            roughness_contrast: 1.35,
+            roughness_invert: true,
+            ao_intensity: 0.75,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.0,
+            roughness_min: 0.06,
+            roughness_max: 0.75,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: Vec::new(),
+        channel_mask: ChannelMask::all(),
+    };
+
+    let worn_leather = MaterialPreset {
+        name: "Worn Leather".to_string(),
+        description: "Organic grain with subtle sheen on raised edges and soft crease AO.".to_string(),
+        category: "Organic".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 1.05,
+            normal_strength: 1.85,
+            roughness_base: 0.56,
+            roughness_contrast: 1.15,
+            ao_intensity: 0.90,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.0,
+            roughness_min: 0.30,
+            roughness_max: 0.88,
+            curvature_strength: 1.0,
+            curvature_roughness_influence: -0.22,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: Vec::new(),
+        channel_mask: ChannelMask::all(),
+    };
+
+    let copper_patina = MaterialPreset {
+        name: "Copper Patina".to_string(),
+        description: "Oxidized copper with bare metallic warmth and chalky verdigris green patina overrides.".to_string(),
+        category: "Metal".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 1.15,
+            normal_strength: 2.00,
+            roughness_base: 0.34,
+            roughness_contrast: 1.20,
+            metallic_threshold: 0.25,
+            metallic_fuzz: 0.14,
+            ao_intensity: 0.95,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.90,
+            roughness_min: 0.18,
+            roughness_max: 0.92,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: vec![ColorMaskRule {
+            name: "Verdigris Patina".to_string(),
+            enabled: true,
+            match_space: ColorMatchSpace::HsvRange,
+            target_rgb: [74, 152, 132],
+            tolerance: 25.0,
+            feather: 0.30,
+            min_saturation: 0.20,
+            min_value: 0.15,
+            metallic_override: Some(0.05),
+            roughness_override: Some(0.88),
+            height_override: None,
+            emission_override: None,
+            strength: 1.0,
+        }],
+        channel_mask: ChannelMask::all(),
+    };
+
+    let asphalt_road = MaterialPreset {
+        name: "Asphalt Road".to_string(),
+        description: "High-frequency aggregate grit with strong micro-normal detail and matte tarmac roughness.".to_string(),
+        category: "Masonry".to_string(),
+        builtin: true,
+        channel_params: ChannelParams {
+            height_contrast: 1.35,
+            height_detail: 0.85,
+            normal_strength: 2.40,
+            roughness_base: 0.82,
+            roughness_contrast: 1.10,
+            ao_intensity: 1.05,
+            ..ChannelParams::default()
+        },
+        pbr_options: PbrGeneratorOptions {
+            metallic_scale: 0.0,
+            roughness_min: 0.58,
+            roughness_max: 0.98,
+            normal_detail_strength: 0.45,
+            ..PbrGeneratorOptions::default()
+        },
+        retro_filters: RetroFilterSettings::default(),
+        extended_filters: ExtendedFilterOptions::default(),
+        color_mask_rules: Vec::new(),
+        channel_mask: ChannelMask::all(),
+    };
+
     vec![
         rusted_metal,
         wood_planks,
@@ -263,6 +454,12 @@ pub fn builtin_material_presets() -> Vec<MaterialPreset> {
         concrete,
         ps1_matte,
         scifi_emissive,
+        brushed_steel,
+        mossy_stone,
+        polished_ceramic,
+        worn_leather,
+        copper_patina,
+        asphalt_road,
     ]
 }
 

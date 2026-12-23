@@ -1181,6 +1181,7 @@ pub fn render_export_tab_ex(
                 ImageExportFormat::Png => "PNG",
                 ImageExportFormat::Jpg => "JPG",
                 ImageExportFormat::Bmp => "BMP",
+                ImageExportFormat::Tga => "TGA",
             };
             egui::ComboBox::from_id_salt("export_format_combo")
                 .selected_text(fmt_lbl)
@@ -1190,6 +1191,7 @@ pub fn render_export_tab_ex(
                         (ImageExportFormat::Png, "PNG"),
                         (ImageExportFormat::Jpg, "JPG"),
                         (ImageExportFormat::Bmp, "BMP"),
+                        (ImageExportFormat::Tga, "TGA"),
                     ] {
                         ui.selectable_value(export_format, fmt, lbl);
                     }

@@ -1,6 +1,10 @@
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
 
 use crate::brushes::BUNDLED_ALPHA_ATTRIBUTION;
+use crate::docs::{
+    find_doc_entry, parse_inline_links, search_docs, DocBlock, DocCategory, DocEntry, DocUiJump,
+    InlineSpan, DOC_ENTRIES,
+};
 use crate::export_templates::{builtin_channel_pack_templates, pack_channels_with_template};
 use crate::filters::apply_retro_filters;
 use crate::mesh::create_primitive;
@@ -8,10 +12,11 @@ use crate::pbr::{derive_pbr_maps_with_rules, generate_sample_crate_texture, solo
 use crate::renderer3d::render_scene_rgba_ex;
 use crate::theme::{vgui_button, vgui_panel_frame, ThemePalette};
 use crate::types::{
-    BrushAlpha, ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace, DitherMode,
-    EnvironmentPreset, MeshPrimitive, PalettePreset, PbrGeneratorOptions, RetroFilterSettings,
-    Viewport3DState, ViewportOptions,
+    BrushAlpha, ChannelId, ChannelMask, ChannelParams, ColorMaskRule, ColorMatchSpace,
+    ControlBindings, DitherMode, EnvironmentPreset, MeshPrimitive, PalettePreset,
+    PbrGeneratorOptions, RetroFilterSettings, Viewport3DState, ViewportOptions,
 };
+use crate::ui_preferences::format_binding;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HelpTopic {
@@ -106,17 +111,141 @@ impl HelpTopic {
     }
 }
 
-#[derive(Default)]
 pub struct HelpUiState {
     pub active_topic: HelpTopic,
+    pub active_doc_id: &'static str,
+    pub active_category: Option<DocCategory>,
     pub search_query: String,
+    pub history_back: Vec<&'static str>,
+    pub history_forward: Vec<&'static str>,
+    pub hovered_doc_id_this_frame: Option<&'static str>,
+    pub requested_open_doc: Option<&'static str>,
     screenshot_cache: [Option<TextureHandle>; 6],
+}
+
+impl Default for HelpUiState {
+    fn default() -> Self {
+        Self {
+            active_topic: HelpTopic::default(),
+            active_doc_id: "quick_start",
+            active_category: None,
+            search_query: String::new(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            hovered_doc_id_this_frame: None,
+            requested_open_doc: None,
+            screenshot_cache: Default::default(),
+        }
+    }
+}
+
+impl HelpUiState {
+    /// Call once at the start of each frame before UI panels register hover targets.
+    pub fn begin_frame(&mut self) {
+        self.hovered_doc_id_this_frame = None;
+    }
+
+    /// Navigate to a specific documentation entry by id, pushing the current entry onto back history.
+    pub fn open_doc(&mut self, doc_id: &'static str) {
+        if find_doc_entry(doc_id).is_none() {
+            return;
+        }
+        if self.active_doc_id != doc_id {
+            self.history_back.push(self.active_doc_id);
+            if self.history_back.len() > 32 {
+                self.history_back.remove(0);
+            }
+            self.history_forward.clear();
+            self.active_doc_id = doc_id;
+        }
+    }
+
+    pub fn navigate_back(&mut self) {
+        if let Some(prev) = self.history_back.pop() {
+            self.history_forward.push(self.active_doc_id);
+            self.active_doc_id = prev;
+        }
+    }
+
+    pub fn navigate_forward(&mut self) {
+        if let Some(next) = self.history_forward.pop() {
+            self.history_back.push(self.active_doc_id);
+            self.active_doc_id = next;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HelpUiOutcome {
     pub open_controls_modal: bool,
     pub open_preferences_modal: bool,
+    pub ui_jump: Option<DocUiJump>,
+}
+
+/// Attaches a Godot-style contextual documentation tooltip to `resp` and registers `doc_id`
+/// for instant `F1` deep-linking while hovered.
+pub fn with_doc_tooltip(
+    resp: egui::Response,
+    doc_id: &'static str,
+    controls: &ControlBindings,
+    help_state: &mut HelpUiState,
+    pal: &ThemePalette,
+) -> egui::Response {
+    if resp.hovered() {
+        help_state.hovered_doc_id_this_frame = Some(doc_id);
+    }
+    let Some(entry) = find_doc_entry(doc_id) else {
+        return resp;
+    };
+    let shortcut = entry
+        .shortcut_action
+        .map(|a| format_binding(controls.binding_for(a)));
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(300.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(entry.title)
+                    .strong()
+                    .color(pal.accent_bright),
+            );
+            if let Some(ref sc) = shortcut {
+                ui.label(
+                    egui::RichText::new(format!("[{sc}]"))
+                        .monospace()
+                        .small()
+                        .color(pal.text_main),
+                );
+            }
+        });
+        ui.label(egui::RichText::new(entry.summary).small().color(pal.text_main));
+        ui.label(
+            egui::RichText::new("Press F1 for full documentation")
+                .small()
+                .italics()
+                .color(pal.text_muted),
+        );
+    })
+}
+
+/// Renders a compact `[?]` documentation button that opens the Doc Browser to `doc_id`.
+pub fn doc_help_button(
+    ui: &mut egui::Ui,
+    doc_id: &'static str,
+    help_state: &mut HelpUiState,
+    pal: &ThemePalette,
+) -> egui::Response {
+    let resp = vgui_button(ui, "?", false, pal);
+    if resp.hovered() {
+        help_state.hovered_doc_id_this_frame = Some(doc_id);
+    }
+    if resp.clicked() {
+        help_state.requested_open_doc = Some(doc_id);
+    }
+    if let Some(entry) = find_doc_entry(doc_id) {
+        resp.on_hover_text(format!("Docs: {} (F1)", entry.title))
+    } else {
+        resp
+    }
 }
 
 /// Returns true if `topic` matches `query` across its label, title, and indexed guide keywords.
@@ -562,254 +691,207 @@ fn render_screenshot_card(
     });
 }
 
-fn guide_step(ui: &mut egui::Ui, pal: &ThemePalette, heading: &str, bullets: &[&str]) {
-    ui.add_space(4.0);
-    vgui_panel_frame(pal, true).show(ui, |ui| {
-        ui.label(egui::RichText::new(heading).strong().color(pal.accent));
-        ui.add_space(2.0);
-        for b in bullets {
-            ui.label(egui::RichText::new(format!("• {b}")).color(pal.text_main));
+fn render_inline_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    pal: &ThemePalette,
+    pending_nav: &mut Option<&'static str>,
+) {
+    let spans = parse_inline_links(text);
+    if spans.iter().all(|s| matches!(s, InlineSpan::Text(_))) {
+        ui.label(text);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for span in spans {
+            match span {
+                InlineSpan::Text(t) => {
+                    ui.label(t);
+                }
+                InlineSpan::Link { id, label } => {
+                    if let Some(target) = find_doc_entry(id) {
+                        let link = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .underline()
+                                        .strong()
+                                        .color(pal.accent_bright),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Open: {}", target.title));
+                        if link.clicked() {
+                            *pending_nav = Some(target.id);
+                        }
+                    } else {
+                        ui.label(label);
+                    }
+                }
+            }
         }
     });
 }
 
-fn render_topic_body(
+fn render_doc_entry_body(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
     ctx: &egui::Context,
     state: &mut HelpUiState,
-    topic: HelpTopic,
+    entry: &'static DocEntry,
+    controls: &ControlBindings,
     alphas: &[BrushAlpha],
     outcome: &mut HelpUiOutcome,
+    pending_nav: &mut Option<&'static str>,
 ) {
-    ui.label(egui::RichText::new(topic.title()).heading().color(pal.accent_bright));
-    ui.add_space(4.0);
-    render_screenshot_card(ui, pal, ctx, state, topic);
+    // Breadcrumb + Jump to UI header
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{}  ›  {}", entry.category.label(), entry.title))
+                .small()
+                .monospace()
+                .color(pal.text_muted),
+        );
+        if let Some(act) = entry.shortcut_action {
+            let sc = format_binding(controls.binding_for(act));
+            ui.label(
+                egui::RichText::new(format!(" {sc} "))
+                    .monospace()
+                    .small()
+                    .strong()
+                    .color(pal.accent_bright)
+                    .background_color(pal.bg_deep),
+            );
+        }
+        if let Some(jump) = entry.ui_jump {
+            if vgui_button(ui, &format!("{} →", jump.label()), false, pal).clicked() {
+                outcome.ui_jump = Some(jump);
+                match jump {
+                    DocUiJump::Controls => outcome.open_controls_modal = true,
+                    DocUiJump::Preferences => outcome.open_preferences_modal = true,
+                    _ => {}
+                }
+            }
+        }
+    });
 
-    match topic {
-        HelpTopic::QuickStart => {
-            guide_step(
-                ui,
-                pal,
-                "1. Bring In a Texture or 3D Mesh",
-                &[
-                    "Drag-and-drop any .png/.jpg/.bmp texture, .obj/.glb/.gltf 3D mesh, .pbrb project, or .gpl/.hex/.pal palette directly onto the window.",
-                    "Or use File -> Import Base Texture... and Mesh -> Cube/Sphere/Plane/Cylinder/Torus.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "2. Generate & Refine PBR Maps",
-                &[
-                    "Open the right-hand PBR Gen tab to tweak Height, Normal, Roughness, Metallic, AO, and Emission sliders live.",
-                    "Add up to 4 Color-Mask Rules to isolate rivets, rust, or glowing LEDs automatically from diffuse colors.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "3. Paint & Export Straight to Engine",
-                &[
-                    "Paint directly on the 2D canvas or on the 3D mesh surface (3D Paint toggle).",
-                    "Export PNG/JPG/BMP, packed ORM/Mask Map textures, Godot 4.4–4.8+ .tres materials, Blender .py scripts, or .glb.",
-                ],
-            );
-        }
-        HelpTopic::PbrAndRules => {
-            guide_step(
-                ui,
-                pal,
-                "PBR Channel Controls & Per-Map Blur / Sharpen",
-                &[
-                    "Each of the 7 channels has an enable toggle, solo button [Solo], reset [R], plus right-click reset on any slider.",
-                    "Use Height & Normal Blur (0–16 px) and Sharpen (0.0–3.0) to tame noisy pixel art or crisp up bevel edges.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Color-Mask PBR Rules (1–4 Color/Hue Overrides)",
-                &[
-                    "Click [+ Add Rule], then click [Pick Color] and sample directly from the 2D canvas.",
-                    "Choose HSV Range (great for glowing LEDs, wood, copper) or RGB Distance, tune Tolerance/Feather, and override Metallic, Roughness, Height, or Emission without painting manual masks.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Material Presets & Layer Stack",
-                &[
-                    "Apply built-in presets (Rusted Metal, Wood Planks, Brick, Concrete, PS1 Matte, Sci-Fi Emissive) or save/load your own JSON presets.",
-                    "Combine Base, Paint, Fill, Filter, and Layer Mask layers with Lock Alpha and Blend Modes in the Layers tab.",
-                ],
-            );
-        }
-        HelpTopic::PaintingAndSeamless => {
-            guide_step(
-                ui,
-                pal,
-                "2D Selection, Transforms & Clone Stamp",
-                &[
-                    "Select tool (T): drag a rectangular marquee, Ctrl+C copy, Ctrl+V paste, Arrow keys to nudge 1px (Shift+Arrows 4px), or click Flip H/V & Rotate 90°.",
-                    "Clone Stamp (C): Alt+Click (or click 'Pick Source') on the 2D canvas to sample, then brush-stamp matching texels with full Undo.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Seamless Texture Toolkit",
-                &[
-                    "Toggle 1x1 / 2x2 / 3x3 tiled 2D preview and paint right across wrapping tile borders cleanly.",
-                    "Use Offset W/2 to shift texture edges into the center, paint out visible seams, and click Un-Offset when done.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Direct 3D Mesh Painting",
-                &[
-                    "Enable [3D Paint] on the 3D toolbar to paint directly onto triangles with raycast UV lookup.",
-                    "Strokes near 90° UV seams automatically project onto neighboring seam texels; Ctrl+Z tile-undoes cleanly.",
-                ],
-            );
-        }
-        HelpTopic::RetroAndPalettes => {
-            guide_step(
-                ui,
-                pal,
-                "Retro Pixelizer, Resize & Indexed Dithering",
-                &[
-                    "In Retro Filter, downsample or Pixelize to retro texel grids, convert sizes (Nearest/Bilinear), and quantize to any palette.",
-                    "Dithering modes include Bayer 4x4, Floyd-Steinberg, Atkinson, and None with adjustable Strength and per-map UV Dilation.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Built-in 32 / 64 / 128-Color Palettes & Extractor",
-                &[
-                    "Expand the left Palette Browser to filter 61+ built-in palettes by tag (warm, cold, retro, modern, 32-color, 64-color, 128-color).",
-                    "Click Extract 8/16/32/64 from Image (median-cut quantization) to pull a cohesive palette directly from your active canvas.",
-                    "Right-click any swatch to set BG, insert/replace/remove FG colors, or reset built-ins to default.",
-                ],
-            );
-        }
-        HelpTopic::Viewport3D => {
-            guide_step(
-                ui,
-                pal,
-                "Navigation: Orbit, Pan, Recenter & Godot Fly Mode",
-                &[
-                    "Orbit: LMB drag | Pan: Shift+MMB drag | Zoom: Scroll wheel | Recenter/Frame: press F.",
-                    "Fly Mode: hold RMB + WASD/QE (scroll wheel adjusts fly speed). Switch Perspective / Orthographic and FOV anytime.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Parallax Height (POM), Environment Presets & Screenshots",
-                &[
-                    "Enable POM Height Preview in the 3D bar and adjust Depth Scale / Steps to see crisp height relief on the GPU OpenGL path.",
-                    "Switch Environment Presets (Godot Default Sky, Warm Sun, Dark Dungeon, Studio Neutral) or drag Shift+RMB to rotate key lighting.",
-                    "Press F12 (or Capture Screenshot) to save the current 3D viewport frame as a PNG.",
-                ],
-            );
-        }
-        HelpTopic::Exporting => {
-            guide_step(
-                ui,
-                pal,
-                "Godot 4.4–4.8+, Blender & GLB Export",
-                &[
-                    "Godot .tres automatically detects project res:// prefixes from your export path (or edit res:// manually) and preserves 1:1 roughness/normal parity.",
-                    "Channel Packing Templates support ORM, Unity URP Mask Map (M/AO/H/Smoothness), Unreal AO/R/M, RMA, and custom R/G/B/A slots with Smoothness invert.",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Quick Re-Export (Ctrl+Shift+E), Watch Base Image & Batch Convert",
-                &[
-                    "Quick Re-Export (Ctrl+Shift+E) repeats your last export to the remembered folder in one keypress.",
-                    "Enable Watch Base Image to auto-reload the source .png whenever you save it in Aseprite or Photoshop.",
-                    "Batch Convert processes an entire folder of base images through a PBR preset + retro filters + Godot .tres/ORM export at once.",
-                ],
-            );
-        }
-        HelpTopic::Shortcuts => {
-            guide_step(
-                ui,
-                pal,
-                "Viewport, Project & Channels",
-                &[
-                    "F1: Open/close Help Center | F11: Fullscreen | F: Recenter active 2D/3D viewport | F12: 3D Screenshot.",
-                    "Ctrl+S: Save .pbrb | Ctrl+Shift+S: Save .pbrb As... | Ctrl+Shift+E: Quick Re-Export | Ctrl+Z / Ctrl+Y: Undo / Redo.",
-                    "1..8: Channel Solo (1:Final Lit, 2:Diffuse, 3:Height R16, 4:Normal, 5:Roughness, 6:Metallic, 7:AO, 8:Emission).",
-                ],
-            );
-            guide_step(
-                ui,
-                pal,
-                "Substance-Style Brush, Selection & Stylus Shortcuts",
-                &[
-                    "Ctrl+RMB drag: Size & Hardness | Ctrl+LMB drag: Opacity/Flow & Alpha Angle.",
-                    "[ / ]: Size | Shift+[ / ]: Hardness | Ctrl+[ / ]: Opacity | Alt+[ / ]: Alpha Angle | V: Symmetry X | X: Swap FG/BG | Space+LMB: 2D Pan.",
-                    "T: Select Rect (Ctrl+C Copy, Ctrl+V Paste, Arrows Nudge, Ctrl+D Clear) | C: Clone Stamp (Alt+Click source) | P or Alt+Click: Eyedropper.",
-                    "Tablet pressure uses native Windows WM_POINTER / Linux touch force plus curve & manual test slider in Preferences.",
-                ],
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if vgui_button(ui, "Open Rebind Controls...", false, pal).clicked() {
-                    outcome.open_controls_modal = true;
-                }
-                if vgui_button(ui, "Open Preferences...", false, pal).clicked() {
-                    outcome.open_preferences_modal = true;
-                }
-            });
-        }
-        HelpTopic::About => {
-            guide_step(
-                ui,
-                pal,
-                "PBRBuddy — Retro PBR Texture Studio",
-                &[
-                    "Built in Rust with eframe/egui + OpenGL (glow) hardware-accelerated 3D preview and calibrated CPU fallback.",
-                    "Live performance stats in the bottom-right status bar display renderer backend, FPS/CPU frame time, last PBR compute time, and RAM breakdown.",
-                    "Licensed under the MIT License.",
-                ],
-            );
-            ui.add_space(4.0);
-            vgui_panel_frame(pal, true).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Bundled CC0 Brush Alpha Attributions")
-                        .strong()
-                        .color(pal.accent),
-                );
-                ui.add_space(2.0);
-                ui.label(BUNDLED_ALPHA_ATTRIBUTION);
-                ui.add_space(3.0);
-                for a in alphas {
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(entry.title)
+            .size(16.0)
+            .strong()
+            .color(pal.accent_bright),
+    );
+    ui.label(egui::RichText::new(entry.summary).color(pal.text_muted));
+    ui.add_space(6.0);
+
+    if let Some(topic) = entry.screenshot_topic {
+        render_screenshot_card(ui, pal, ctx, state, topic);
+        ui.add_space(6.0);
+    }
+
+    for block in entry.body {
+        match block {
+            DocBlock::Paragraph(text) => {
+                render_inline_text(ui, text, pal, pending_nav);
+                ui.add_space(5.0);
+            }
+            DocBlock::Bullets(items) => {
+                vgui_panel_frame(pal, true).show(ui, |ui| {
+                    for item in *items {
+                        ui.horizontal_top(|ui| {
+                            ui.label(egui::RichText::new("•").strong().color(pal.accent));
+                            ui.vertical(|ui| {
+                                render_inline_text(ui, item, pal, pending_nav);
+                            });
+                        });
+                    }
+                });
+                ui.add_space(5.0);
+            }
+            DocBlock::Code(code) => {
+                vgui_panel_frame(pal, true).show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "• {} ({}x{}): {}",
-                            a.name, a.width, a.height, a.attribution
-                        ))
-                        .small()
-                        .color(pal.text_muted),
+                        egui::RichText::new(*code)
+                            .monospace()
+                            .color(pal.accent_bright),
                     );
-                }
-            });
+                });
+                ui.add_space(5.0);
+            }
+            DocBlock::Tip(tip) => {
+                vgui_panel_frame(pal, false).show(ui, |ui| {
+                    ui.label(egui::RichText::new("TIP").small().strong().color(pal.accent_bright));
+                    render_inline_text(ui, tip, pal, pending_nav);
+                });
+                ui.add_space(5.0);
+            }
+            DocBlock::Note(note) => {
+                vgui_panel_frame(pal, false).show(ui, |ui| {
+                    ui.label(egui::RichText::new("NOTE").small().strong().color(pal.text_muted));
+                    render_inline_text(ui, note, pal, pending_nav);
+                });
+                ui.add_space(5.0);
+            }
         }
+    }
+
+    if entry.id == "tool_alpha_stamp" {
+        vgui_panel_frame(pal, true).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Bundled Alphas Loaded: {} ({})",
+                    alphas.len(),
+                    BUNDLED_ALPHA_ATTRIBUTION
+                ))
+                .small()
+                .color(pal.text_muted),
+            );
+        });
+        ui.add_space(5.0);
+    }
+
+    if !entry.related.is_empty() {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("See Also:")
+                    .small()
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            for &rel_id in entry.related {
+                if let Some(rel) = find_doc_entry(rel_id) {
+                    if vgui_button(ui, rel.title, false, pal).clicked() {
+                        *pending_nav = Some(rel.id);
+                    }
+                }
+            }
+        });
     }
 }
 
-/// Renders the searchable Help Center modal with topic guides and real in-engine screenshots.
+/// Renders the searchable Godot-style Documentation Browser modal using default keybindings.
 pub fn render_help_window(
     ctx: &egui::Context,
     open: &mut bool,
     state: &mut HelpUiState,
+    pal: &ThemePalette,
+    alphas: &[BrushAlpha],
+) -> HelpUiOutcome {
+    let default_controls = ControlBindings::default();
+    render_help_window_with_controls(ctx, open, state, &default_controls, pal, alphas)
+}
+
+/// Renders the searchable Godot-style Documentation Browser modal with live shortcut display,
+/// category tabs, clickable inline cross-references, history navigation, and Jump-to-UI actions.
+pub fn render_help_window_with_controls(
+    ctx: &egui::Context,
+    open: &mut bool,
+    state: &mut HelpUiState,
+    controls: &ControlBindings,
     pal: &ThemePalette,
     alphas: &[BrushAlpha],
 ) -> HelpUiOutcome {
@@ -821,74 +903,121 @@ pub fn render_help_window(
     let max_w = (screen.width() - 24.0).max(260.0);
     let max_h = (screen.height() - 24.0).max(220.0);
     let mut win_open = *open;
+    let mut pending_nav: Option<&'static str> = None;
 
-    egui::Window::new("PBRBuddy — Help Center, Guides & Visual Reference")
+    egui::Window::new("PBRBuddy — Documentation & Visual Reference (F1)")
         .open(&mut win_open)
+        .order(egui::Order::Foreground)
         .resizable(true)
-        .default_width(740.0_f32.min(max_w))
-        .default_height(540.0_f32.min(max_h))
+        .default_width(820.0_f32.min(max_w))
+        .default_height(560.0_f32.min(max_h))
         .max_width(max_w)
         .max_height(max_h)
         .show(ctx, |ui| {
-            // Search strip
+            // Navigation & Search bar
             ui.horizontal(|ui| {
+                let can_back = !state.history_back.is_empty();
+                let can_fwd = !state.history_forward.is_empty();
+                if ui
+                    .add_enabled(can_back, egui::Button::new("◀"))
+                    .on_hover_text("Back")
+                    .clicked()
+                {
+                    state.navigate_back();
+                }
+                if ui
+                    .add_enabled(can_fwd, egui::Button::new("▶"))
+                    .on_hover_text("Forward")
+                    .clicked()
+                {
+                    state.navigate_forward();
+                }
                 ui.label(egui::RichText::new("Search:").strong().color(pal.text_main));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.search_query)
-                        .hint_text("Filter guides, Godot, POM, clone stamp, F12...")
-                        .desired_width((ui.available_width() - 60.0).max(120.0)),
+                        .hint_text("Search tools, ONNX, POM, TGA, CLI, shortcuts, filters...")
+                        .desired_width((ui.available_width() - 56.0).max(120.0)),
                 );
                 if !state.search_query.is_empty() && vgui_button(ui, "Clear", false, pal).clicked() {
                     state.search_query.clear();
                 }
             });
+
+            // Category filter tabs
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if vgui_button(
+                    ui,
+                    &format!("All ({})", DOC_ENTRIES.len()),
+                    state.active_category.is_none(),
+                    pal,
+                )
+                .clicked()
+                {
+                    state.active_category = None;
+                }
+                for cat in DocCategory::ALL {
+                    if vgui_button(ui, cat.label(), state.active_category == Some(cat), pal)
+                        .clicked()
+                    {
+                        state.active_category = Some(cat);
+                    }
+                }
+            });
             ui.separator();
 
-            let matching: Vec<HelpTopic> = HelpTopic::ALL
-                .iter()
-                .copied()
-                .filter(|t| topic_matches_search(*t, &state.search_query))
-                .collect();
-            if !matching.is_empty() && !matching.contains(&state.active_topic) {
-                state.active_topic = matching[0];
+            let matches = search_docs(&state.search_query, state.active_category);
+            if !matches.is_empty()
+                && !matches.iter().any(|(e, _)| e.id == state.active_doc_id)
+                && (!state.search_query.trim().is_empty() || state.active_category.is_some())
+            {
+                state.active_doc_id = matches[0].0.id;
             }
+            let active_entry = find_doc_entry(state.active_doc_id).unwrap_or(&DOC_ENTRIES[0]);
 
-            let narrow = ui.available_width() < 540.0;
+            let narrow = ui.available_width() < 560.0;
             if narrow {
-                ui.horizontal_wrapped(|ui| {
-                    for topic in &matching {
-                        if vgui_button(ui, topic.label(), state.active_topic == *topic, pal).clicked()
-                        {
-                            state.active_topic = *topic;
+                egui::ComboBox::from_id_salt("doc_narrow_entry_combo")
+                    .selected_text(active_entry.title)
+                    .width((ui.available_width() - 8.0).max(160.0))
+                    .show_ui(ui, |ui| {
+                        for (entry, _) in &matches {
+                            if ui
+                                .selectable_label(state.active_doc_id == entry.id, entry.title)
+                                .clicked()
+                            {
+                                pending_nav = Some(entry.id);
+                            }
                         }
-                    }
-                });
+                    });
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_salt("help_body_narrow")
+                    .id_salt("doc_body_narrow")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if matching.is_empty() {
+                        if matches.is_empty() {
                             ui.label(
-                                egui::RichText::new("No help topics match your search.")
+                                egui::RichText::new("No documentation entries match your search.")
                                     .color(pal.text_muted),
                             );
                         } else {
-                            render_topic_body(
+                            render_doc_entry_body(
                                 ui,
                                 pal,
                                 ctx,
                                 state,
-                                state.active_topic,
+                                active_entry,
+                                controls,
                                 alphas,
                                 &mut outcome,
+                                &mut pending_nav,
                             );
                         }
                     });
             } else {
                 let total_w = ui.available_width();
-                let side_w = 170.0_f32.min((total_w * 0.30).max(132.0));
-                let body_h = ui.available_height().max(200.0);
+                let side_w = 210.0_f32.min((total_w * 0.30).max(155.0));
+                let body_h = ui.available_height().max(220.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
                         Vec2::new(side_w, body_h),
@@ -896,33 +1025,27 @@ pub fn render_help_window(
                         |ui| {
                             vgui_panel_frame(pal, false).show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("GUIDE TOPICS")
+                                    egui::RichText::new(format!("TOPICS ({})", matches.len()))
                                         .small()
                                         .strong()
                                         .color(pal.text_muted),
                                 );
                                 ui.add_space(3.0);
                                 egui::ScrollArea::vertical()
-                                    .id_salt("help_topic_nav")
+                                    .id_salt("doc_topic_nav")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        if matching.is_empty() {
+                                        if matches.is_empty() {
                                             ui.label(
                                                 egui::RichText::new("No matches")
                                                     .small()
                                                     .color(pal.text_muted),
                                             );
                                         }
-                                        for topic in &matching {
-                                            if vgui_button(
-                                                ui,
-                                                topic.label(),
-                                                state.active_topic == *topic,
-                                                pal,
-                                            )
-                                            .clicked()
-                                            {
-                                                state.active_topic = *topic;
+                                        for (entry, _) in &matches {
+                                            let active = state.active_doc_id == entry.id;
+                                            if vgui_button(ui, entry.title, active, pal).clicked() {
+                                                pending_nav = Some(entry.id);
                                             }
                                         }
                                     });
@@ -930,31 +1053,33 @@ pub fn render_help_window(
                         },
                     );
                     ui.add_space(4.0);
-                    let right_w = ui.available_width().max(220.0);
+                    let right_w = ui.available_width().max(240.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(right_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             egui::ScrollArea::vertical()
-                                .id_salt("help_body_wide")
+                                .id_salt("doc_body_wide")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    if matching.is_empty() {
+                                    if matches.is_empty() {
                                         ui.label(
                                             egui::RichText::new(
-                                                "No help topics match your search.",
+                                                "No documentation entries match your search.",
                                             )
                                             .color(pal.text_muted),
                                         );
                                     } else {
-                                        render_topic_body(
+                                        render_doc_entry_body(
                                             ui,
                                             pal,
                                             ctx,
                                             state,
-                                            state.active_topic,
+                                            active_entry,
+                                            controls,
                                             alphas,
                                             &mut outcome,
+                                            &mut pending_nav,
                                         );
                                     }
                                 });
@@ -963,6 +1088,9 @@ pub fn render_help_window(
                 });
             }
         });
+    if let Some(target_id) = pending_nav {
+        state.open_doc(target_id);
+    }
     *open = win_open;
     outcome
 }

@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 
 use crate::pbr::{height_to_r16, solo_channel_rgba};
 use crate::types::{
-    ChannelId, ChannelMask, ChannelPackSource, ChannelParams, ExportFormat, ExportOptions,
-    ExportPresetKind, GodotCullMode, GodotDiffuseMode, GodotShadingMode, GodotSpecularMode,
-    GodotTextureFilter, GodotTransparency, MeshData, PbrMaps, ResizeFilter,
+    BaseChannelOverrides, ChannelId, ChannelMask, ChannelPackSource, ChannelParams, ExportFormat,
+    ExportOptions, ExportPresetKind, GodotCullMode, GodotDiffuseMode, GodotShadingMode,
+    GodotSpecularMode, GodotTextureFilter, GodotTransparency, MeshData, PbrMaps, ResizeFilter,
 };
 
 pub use crate::presets::{batch_convert_folder, BatchConvertConfig, BatchConvertReport};
@@ -21,6 +21,7 @@ pub enum ImageExportFormat {
     Png,
     Jpg,
     Bmp,
+    Tga,
 }
 
 impl From<ExportFormat> for ImageExportFormat {
@@ -29,6 +30,7 @@ impl From<ExportFormat> for ImageExportFormat {
             ExportFormat::Png => Self::Png,
             ExportFormat::Jpg => Self::Jpg,
             ExportFormat::Bmp => Self::Bmp,
+            ExportFormat::Tga => Self::Tga,
         }
     }
 }
@@ -39,6 +41,7 @@ impl From<ImageExportFormat> for ExportFormat {
             ImageExportFormat::Png => Self::Png,
             ImageExportFormat::Jpg => Self::Jpg,
             ImageExportFormat::Bmp => Self::Bmp,
+            ImageExportFormat::Tga => Self::Tga,
         }
     }
 }
@@ -49,6 +52,17 @@ impl ImageExportFormat {
             Self::Png => "png",
             Self::Jpg => "jpg",
             Self::Bmp => "bmp",
+            Self::Tga => "tga",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpg),
+            "bmp" => Some(Self::Bmp),
+            "tga" => Some(Self::Tga),
+            _ => None,
         }
     }
 
@@ -57,6 +71,7 @@ impl ImageExportFormat {
             Self::Png => ImageFormat::Png,
             Self::Jpg => ImageFormat::Jpeg,
             Self::Bmp => ImageFormat::Bmp,
+            Self::Tga => ImageFormat::Tga,
         }
     }
 }
@@ -443,7 +458,7 @@ fn save_rgba_image(
         return Err("Cannot export empty 0-sized image".to_string());
     }
     match fmt {
-        ImageExportFormat::Png | ImageExportFormat::Bmp => {
+        ImageExportFormat::Png | ImageExportFormat::Bmp | ImageExportFormat::Tga => {
             let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba)
                 .ok_or_else(|| "Invalid RGBA buffer size for export".to_string())?;
             img.save_with_format(path, fmt.image_format())
@@ -476,7 +491,7 @@ fn save_height_image(path: &Path, maps: &PbrMaps, fmt: ImageExportFormat) -> Res
             img.save_with_format(path, ImageFormat::Png)
                 .map_err(|e| format!("Failed to save {}: {e}", path.display()))
         }
-        ImageExportFormat::Jpg | ImageExportFormat::Bmp => {
+        ImageExportFormat::Jpg | ImageExportFormat::Bmp | ImageExportFormat::Tga => {
             let gray: Vec<u8> = maps
                 .height_map
                 .iter()
@@ -1800,6 +1815,536 @@ pub fn export_glb(
     .map(|_| ())
 }
 
+/// Companion PBR texture files detected alongside an imported base/diffuse texture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectedMapSet {
+    pub height: Option<PathBuf>,
+    pub normal: Option<PathBuf>,
+    pub orm: Option<PathBuf>,
+    pub roughness: Option<PathBuf>,
+    pub metallic: Option<PathBuf>,
+    pub ao: Option<PathBuf>,
+    pub emission: Option<PathBuf>,
+}
+
+impl DetectedMapSet {
+    pub fn count(&self) -> usize {
+        [
+            self.height.is_some(),
+            self.normal.is_some(),
+            self.orm.is_some(),
+            self.roughness.is_some(),
+            self.metallic.is_some(),
+            self.ao.is_some(),
+            self.emission.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+}
+
+fn strip_known_diffuse_suffix(stem: &str) -> &str {
+    const DIFFUSE_SUFFIXES: &[&str] = &[
+        "_diffuse",
+        "_albedo",
+        "_basecolor",
+        "_base_color",
+        "_color",
+        "_diff",
+        "_col",
+        "_bc",
+        "_d",
+        "-diffuse",
+        "-albedo",
+        "-basecolor",
+        "-color",
+    ];
+    let lower = stem.to_ascii_lowercase();
+    for sfx in DIFFUSE_SUFFIXES {
+        if lower.ends_with(sfx) && stem.len() > sfx.len() {
+            return &stem[..stem.len() - sfx.len()];
+        }
+    }
+    stem
+}
+
+fn find_companion_in_dir(dir: &Path, base_prefix: &str, suffixes: &[&str]) -> Option<PathBuf> {
+    const EXTS: &[&str] = &["png", "tga", "bmp", "jpg", "jpeg"];
+    let entries = fs::read_dir(dir).ok()?;
+    let prefix_lower = base_prefix.to_ascii_lowercase();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        if !EXTS.contains(&ext_lower.as_str()) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem_lower = stem.to_ascii_lowercase();
+        for sfx in suffixes {
+            if stem_lower == format!("{prefix_lower}{sfx}") {
+                candidates.push(path);
+                break;
+            }
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// Inspect the directory containing `base_path` for companion PBR maps sharing the same
+/// base stem (e.g. `brick_diffuse.png` -> `brick_normal.png`, `brick_height.png`, `brick_orm.png`, etc.).
+pub fn detect_companion_maps(base_path: &Path) -> DetectedMapSet {
+    let mut out = DetectedMapSet::default();
+    let Some(dir) = base_path.parent() else {
+        return out;
+    };
+    let Some(raw_stem) = base_path.file_stem().and_then(|s| s.to_str()) else {
+        return out;
+    };
+    if raw_stem.is_empty() {
+        return out;
+    }
+    let prefix = strip_known_diffuse_suffix(raw_stem);
+
+    out.height = find_companion_in_dir(
+        dir,
+        prefix,
+        &[
+            "_height",
+            "_disp",
+            "_displacement",
+            "_bump",
+            "_hgt",
+            "_h",
+            "-height",
+            "-disp",
+        ],
+    );
+    out.normal = find_companion_in_dir(
+        dir,
+        prefix,
+        &[
+            "_normal",
+            "_normalgl",
+            "_normaldx",
+            "_nrm",
+            "_nor",
+            "_n",
+            "-normal",
+            "-nrm",
+        ],
+    );
+    out.orm = find_companion_in_dir(dir, prefix, &["_orm", "_aorm", "_rma", "-orm"]);
+    out.roughness = find_companion_in_dir(
+        dir,
+        prefix,
+        &["_roughness", "_rough", "_rgh", "_r", "-roughness", "-rough"],
+    );
+    out.metallic = find_companion_in_dir(
+        dir,
+        prefix,
+        &[
+            "_metallic",
+            "_metalness",
+            "_metal",
+            "_met",
+            "_m",
+            "-metallic",
+            "-metal",
+        ],
+    );
+    out.ao = find_companion_in_dir(
+        dir,
+        prefix,
+        &["_ao", "_occlusion", "_ambientocclusion", "-ao", "-occlusion"],
+    );
+    out.emission = find_companion_in_dir(
+        dir,
+        prefix,
+        &["_emission", "_emissive", "_emi", "_emit", "-emission"],
+    );
+
+    // Never match the base image itself as a companion map.
+    let canonical_base = fs::canonicalize(base_path).ok();
+    let filter_self = |slot: &mut Option<PathBuf>| {
+        if let Some(ref p) = slot {
+            if p == base_path
+                || canonical_base.is_some() && fs::canonicalize(p).ok() == canonical_base
+            {
+                *slot = None;
+            }
+        }
+    };
+    filter_self(&mut out.height);
+    filter_self(&mut out.normal);
+    filter_self(&mut out.orm);
+    filter_self(&mut out.roughness);
+    filter_self(&mut out.metallic);
+    filter_self(&mut out.ao);
+    filter_self(&mut out.emission);
+
+    out
+}
+
+fn load_rgba_resized(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let img = image::open(path)
+        .map_err(|e| format!("Failed to open companion map '{}': {e}", path.display()))?;
+    let rgba = img.to_rgba8();
+    if rgba.width() == width && rgba.height() == height {
+        Ok(rgba.into_raw())
+    } else {
+        Ok(crate::filters::resize_rgba(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            width,
+            height,
+            ResizeFilter::Bilinear,
+            true,
+        ))
+    }
+}
+
+/// Load detected companion maps into a `BaseChannelOverrides` matching `(width, height)`.
+/// Returns `(overrides, loaded_channel_count)`.
+pub fn load_companion_overrides(
+    detected: &DetectedMapSet,
+    width: u32,
+    height: u32,
+) -> Result<(BaseChannelOverrides, usize), String> {
+    let mut ov = BaseChannelOverrides::default();
+    let mut loaded = 0usize;
+
+    if let Some(ref p) = detected.height {
+        ov.height = Some(load_rgba_resized(p, width, height)?);
+        loaded += 1;
+    }
+    if let Some(ref p) = detected.normal {
+        ov.normal = Some(load_rgba_resized(p, width, height)?);
+        loaded += 1;
+    }
+    if let Some(ref p) = detected.orm {
+        ov.orm = Some(load_rgba_resized(p, width, height)?);
+        loaded += 1;
+    } else if detected.ao.is_some() || detected.roughness.is_some() || detected.metallic.is_some() {
+        let npx = (width as usize) * (height as usize);
+        let mut orm = vec![0u8; npx * 4];
+        for px in orm.chunks_exact_mut(4) {
+            px[0] = 255; // default AO = 1.0
+            px[1] = 128; // default Roughness = 0.5
+            px[2] = 0;   // default Metallic = 0.0
+            px[3] = 255;
+        }
+        if let Some(ref p) = detected.ao {
+            let buf = load_rgba_resized(p, width, height)?;
+            for (dst, src) in orm.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+                dst[0] = src[0];
+            }
+            loaded += 1;
+        }
+        if let Some(ref p) = detected.roughness {
+            let buf = load_rgba_resized(p, width, height)?;
+            for (dst, src) in orm.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+                dst[1] = src[0];
+            }
+            loaded += 1;
+        }
+        if let Some(ref p) = detected.metallic {
+            let buf = load_rgba_resized(p, width, height)?;
+            for (dst, src) in orm.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+                dst[2] = src[0];
+            }
+            loaded += 1;
+        }
+        ov.orm = Some(orm);
+    }
+    if let Some(ref p) = detected.emission {
+        ov.emission = Some(load_rgba_resized(p, width, height)?);
+        loaded += 1;
+    }
+
+    Ok((ov, loaded))
+}
+
+const CLI_HELP_TEXT: &str = "\
+PBRBuddy Headless CLI
+
+Usage:
+  pbrbuddy [project.pbrb]
+  pbrbuddy --export <project.pbrb> --out <dir> [--format png|jpg|bmp|tga] [--godot] [--blender] [--glb]
+  pbrbuddy --batch-convert <in_dir> --out <out_dir> [--preset <name>] [--format png|jpg|bmp|tga] [--retro] [--godot]
+  pbrbuddy --help
+
+Options:
+  --export <file>        Headless export of a .pbrb project into --out directory.
+  --batch-convert <dir>  Headless batch convert all images in <dir> using a material preset.
+  --out <dir>            Output directory (required for --export and --batch-convert).
+  --format <fmt>         Image format: png (default), jpg, bmp, or tga.
+  --preset <name>        Built-in preset name for --batch-convert (default: Rusted Metal).
+  --retro                Apply preset retro filters during --batch-convert.
+  --godot                Also write Godot 4.x .tres StandardMaterial3D file.
+  --blender              Also write Blender 4.x Python material script (.py).
+  --glb                  Also export a binary glTF (.glb) mesh with embedded textures.
+  --help, -h             Print this help text and exit.
+";
+
+/// Parses and executes headless CLI commands if CLI flags are present.
+/// Returns `None` when the app should launch its normal GUI (including `pbrbuddy foo.pbrb`).
+pub fn try_run_cli_from_args(args: &[String]) -> Option<Result<String, String>> {
+    let tail = if args.len() > 1 { &args[1..] } else { return None };
+    if !tail.iter().any(|a| a.starts_with('-')) {
+        return None;
+    }
+    if tail.iter().any(|a| a == "--help" || a == "-h") {
+        return Some(Ok(CLI_HELP_TEXT.to_string()));
+    }
+
+    let mut export_proj: Option<PathBuf> = None;
+    let mut batch_in: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut fmt_override: Option<ImageExportFormat> = None;
+    let mut preset_name: Option<String> = None;
+    let mut flag_godot = false;
+    let mut flag_blender = false;
+    let mut flag_glb = false;
+    let mut flag_retro = false;
+
+    let mut i = 0usize;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--export" => {
+                let Some(val) = tail.get(i + 1) else {
+                    return Some(Err("--export requires a <project.pbrb> path".to_string()));
+                };
+                export_proj = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--batch-convert" => {
+                let Some(val) = tail.get(i + 1) else {
+                    return Some(Err("--batch-convert requires an <in_dir> path".to_string()));
+                };
+                batch_in = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out" | "-o" => {
+                let Some(val) = tail.get(i + 1) else {
+                    return Some(Err("--out requires an output directory path".to_string()));
+                };
+                out_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--format" | "-f" => {
+                let Some(val) = tail.get(i + 1) else {
+                    return Some(Err("--format requires png|jpg|bmp|tga".to_string()));
+                };
+                let Some(parsed) = ImageExportFormat::from_name(val) else {
+                    return Some(Err(format!(
+                        "Unsupported --format '{val}' (expected png, jpg, bmp, or tga)"
+                    )));
+                };
+                fmt_override = Some(parsed);
+                i += 2;
+            }
+            "--preset" => {
+                let Some(val) = tail.get(i + 1) else {
+                    return Some(Err("--preset requires a preset name".to_string()));
+                };
+                preset_name = Some(val.clone());
+                i += 2;
+            }
+            "--godot" => {
+                flag_godot = true;
+                i += 1;
+            }
+            "--blender" => {
+                flag_blender = true;
+                i += 1;
+            }
+            "--glb" => {
+                flag_glb = true;
+                i += 1;
+            }
+            "--retro" => {
+                flag_retro = true;
+                i += 1;
+            }
+            other => {
+                return Some(Err(format!(
+                    "Unknown CLI argument '{other}'. Run with --help for usage."
+                )));
+            }
+        }
+    }
+
+    if export_proj.is_some() && batch_in.is_some() {
+        return Some(Err(
+            "Cannot combine --export and --batch-convert in one invocation.".to_string(),
+        ));
+    }
+
+    if let Some(proj_path) = export_proj {
+        let Some(out) = out_dir else {
+            return Some(Err("--export requires --out <dir>".to_string()));
+        };
+        return Some(run_cli_export_project(
+            &proj_path,
+            &out,
+            fmt_override,
+            flag_godot,
+            flag_blender,
+            flag_glb,
+        ));
+    }
+
+    if let Some(in_dir) = batch_in {
+        let Some(out) = out_dir else {
+            return Some(Err("--batch-convert requires --out <dir>".to_string()));
+        };
+        return Some(run_cli_batch_convert(
+            &in_dir,
+            &out,
+            preset_name.as_deref(),
+            fmt_override.unwrap_or(ImageExportFormat::Png),
+            flag_retro,
+            flag_godot,
+        ));
+    }
+
+    Some(Err(
+        "No CLI command specified. Use --export, --batch-convert, or --help.".to_string(),
+    ))
+}
+
+fn run_cli_export_project(
+    proj_path: &Path,
+    out_dir: &Path,
+    fmt_override: Option<ImageExportFormat>,
+    flag_godot: bool,
+    flag_blender: bool,
+    flag_glb: bool,
+) -> Result<String, String> {
+    let mut proj = crate::project::load_project(proj_path)?;
+    proj.sanitize_finite();
+    let mut cache = crate::layers::CompositeCache::default();
+    let mut maps = PbrMaps::neutral(proj.layers.width.max(1), proj.layers.height.max(1));
+    proj.layers.composite_with_cache_with_rules_into(
+        &proj.channel_params,
+        &proj.pbr_options,
+        &proj.material_channels,
+        &proj.color_mask_rules,
+        &mut cache,
+        &mut maps,
+    );
+    let asset = sanitize_asset_name(&proj.name);
+    let fmt = fmt_override.unwrap_or(ImageExportFormat::Png);
+    let report = export_texture_set_with_options(
+        out_dir,
+        &asset,
+        &maps,
+        fmt,
+        &proj.material_channels,
+        &proj.export_options,
+    )?;
+    let mut files = report.written_files.len();
+    if flag_godot {
+        let prefix = resolve_godot_export_prefix(out_dir, "res://textures", true);
+        let tres_path = out_dir.join(format!("{asset}.tres"));
+        export_godot_tres_with_options(
+            &tres_path,
+            &asset,
+            &proj.channel_params,
+            fmt,
+            proj.viewport.nearest_filter,
+            &prefix,
+            &proj.material_channels,
+            &proj.export_options,
+        )?;
+        files += 1;
+    }
+    if flag_blender {
+        let py_path = out_dir.join(format!("{asset}_blender.py"));
+        export_blender_py_with_options(
+            &py_path,
+            &asset,
+            &proj.channel_params,
+            fmt,
+            proj.viewport.nearest_filter,
+            &proj.material_channels,
+            &proj.export_options,
+        )?;
+        files += 1;
+    }
+    if flag_glb {
+        let mesh = crate::mesh::create_primitive(proj.viewport.mesh_primitive);
+        let glb_path = out_dir.join(format!("{asset}.glb"));
+        export_glb_with_options(
+            &glb_path,
+            &[mesh],
+            &maps,
+            proj.viewport.nearest_filter,
+            &proj.material_channels,
+            &proj.export_options,
+        )?;
+        files += 1;
+    }
+    Ok(format!(
+        "Exported '{asset}' ({files} files) to {}",
+        out_dir.display()
+    ))
+}
+
+fn run_cli_batch_convert(
+    in_dir: &Path,
+    out_dir: &Path,
+    preset_name: Option<&str>,
+    fmt: ImageExportFormat,
+    apply_retro: bool,
+    export_godot: bool,
+) -> Result<String, String> {
+    let presets = crate::presets::builtin_material_presets();
+    let preset = if let Some(name) = preset_name {
+        let lower = name.trim().to_ascii_lowercase();
+        presets
+            .into_iter()
+            .find(|p| p.name.to_ascii_lowercase() == lower)
+            .ok_or_else(|| format!("Unknown built-in preset '{name}'"))?
+    } else {
+        presets.into_iter().next().unwrap_or_default()
+    };
+
+    let cfg = BatchConvertConfig {
+        input_dir: in_dir.to_path_buf(),
+        output_dir: out_dir.to_path_buf(),
+        preset,
+        apply_retro_filters: apply_retro,
+        export_format: fmt,
+        export_options: ExportOptions::default(),
+        export_godot_tres: export_godot,
+        godot_res_prefix: None,
+    };
+    let report = batch_convert_folder(&cfg)?;
+    Ok(format!(
+        "Batch converted {} images ({} failed) into {}",
+        report.processed,
+        report.failed.len(),
+        out_dir.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,6 +2427,7 @@ mod tests {
             ImageExportFormat::Png,
             ImageExportFormat::Jpg,
             ImageExportFormat::Bmp,
+            ImageExportFormat::Tga,
         ] {
             let sub = dir.path().join(fmt.extension());
             let paths = export_texture_set(&sub, "crate", &maps, fmt).unwrap();
@@ -2251,5 +2797,75 @@ mod tests {
             resolve_godot_export_prefix(&nested, "res://textures", true),
             "res://assets/materials/crate"
         );
+    }
+
+    #[test]
+    fn detect_and_load_companion_maps_finds_sibling_pbr_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let px = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(4, 4, vec![128u8; 4 * 4 * 4]).unwrap();
+        let base_path = dir.path().join("brick_diffuse.png");
+        let normal_path = dir.path().join("brick_normal.png");
+        let height_path = dir.path().join("brick_height.tga");
+        let rough_path = dir.path().join("brick_roughness.png");
+        px.save_with_format(&base_path, ImageFormat::Png).unwrap();
+        px.save_with_format(&normal_path, ImageFormat::Png).unwrap();
+        px.save_with_format(&height_path, ImageFormat::Tga).unwrap();
+        px.save_with_format(&rough_path, ImageFormat::Png).unwrap();
+
+        let detected = detect_companion_maps(&base_path);
+        assert_eq!(detected.normal.as_deref(), Some(normal_path.as_path()));
+        assert_eq!(detected.height.as_deref(), Some(height_path.as_path()));
+        assert_eq!(detected.roughness.as_deref(), Some(rough_path.as_path()));
+        assert!(detected.orm.is_none());
+        assert_eq!(detected.count(), 3);
+
+        let (ov, loaded) = load_companion_overrides(&detected, 4, 4).unwrap();
+        assert_eq!(loaded, 3);
+        assert!(ov.height.is_some());
+        assert!(ov.normal.is_some());
+        assert!(ov.orm.is_some());
+        assert!(ov.emission.is_none());
+    }
+
+    #[test]
+    fn cli_headless_export_and_batch_convert_work() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plain GUI args return None
+        assert!(try_run_cli_from_args(&["pbrbuddy".to_string()]).is_none());
+        assert!(try_run_cli_from_args(&["pbrbuddy".to_string(), "foo.pbrb".to_string()]).is_none());
+
+        // --help returns Ok
+        let help = try_run_cli_from_args(&["pbrbuddy".to_string(), "--help".to_string()])
+            .unwrap()
+            .unwrap();
+        assert!(help.contains("--export"));
+        assert!(help.contains("--batch-convert"));
+
+        // Save a project and run --export --format tga --godot
+        let crate_rgba = generate_sample_crate_texture(16, 16);
+        let stack = crate::types::LayerStack::new_with_base(16, 16, "base.png", crate_rgba);
+        let proj = crate::project::PbrProject::new("cli_crate", 16, 16, stack);
+        let pbrb_path = dir.path().join("cli_crate.pbrb");
+        crate::project::save_project(&pbrb_path, &proj).unwrap();
+
+        let out_dir = dir.path().join("out");
+        let msg = try_run_cli_from_args(&[
+            "pbrbuddy".to_string(),
+            "--export".to_string(),
+            pbrb_path.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            "--format".to_string(),
+            "tga".to_string(),
+            "--godot".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(msg.contains("cli_crate"));
+        assert!(out_dir.join("cli_crate_diffuse.tga").is_file());
+        assert!(out_dir.join("cli_crate.tres").is_file());
+
+        // Built-in presets now have 12 entries
+        assert_eq!(crate::presets::builtin_material_presets().len(), 12);
     }
 }

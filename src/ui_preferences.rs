@@ -772,28 +772,68 @@ fn render_section_controls(
     }
 
     ui.add_space(4.0);
-    let actions: Vec<ControlAction> = prefs.controls.bindings.keys().copied().collect();
-    egui::Grid::new("prefs_controls_grid")
-        .num_columns(3)
-        .striped(true)
-        .spacing(Vec2::new(10.0, 4.0))
-        .show(ui, |ui| {
-            for act in actions {
-                let kb = prefs.controls.binding_for(act);
-                let capturing = *capturing_action == Some(act);
-                ui.label(action_label(act));
-                ui.label(
-                    egui::RichText::new(format_binding(kb))
-                        .monospace()
-                        .color(pal.accent),
-                );
-                let btn_lbl = if capturing { "Press key..." } else { "Rebind" };
-                if vgui_button(ui, btn_lbl, capturing, pal).clicked() {
-                    *capturing_action = Some(act);
-                }
-                ui.end_row();
+    let search_id = egui::Id::new("prefs_controls_search_query");
+    let mut search_query = ui
+        .data_mut(|d| d.get_temp::<String>(search_id))
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label("Search:");
+        ui.add(
+            egui::TextEdit::singleline(&mut search_query)
+                .desired_width((ui.available_width() - 48.0).max(120.0))
+                .hint_text("Filter action or key (e.g. orbit, ctrl+s, brush)..."),
+        );
+        if !search_query.is_empty() && vgui_button(ui, "×", false, pal).clicked() {
+            search_query.clear();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(search_id, search_query.clone()));
+
+    let q_lower = search_query.trim().to_ascii_lowercase();
+    ui.add_space(4.0);
+    let actions: Vec<ControlAction> = prefs
+        .controls
+        .bindings
+        .keys()
+        .copied()
+        .filter(|&act| {
+            if q_lower.is_empty() {
+                return true;
             }
-        });
+            let lbl = action_label(act).to_ascii_lowercase();
+            let kb_str = format_binding(prefs.controls.binding_for(act)).to_ascii_lowercase();
+            lbl.contains(&q_lower) || kb_str.contains(&q_lower)
+        })
+        .collect();
+    if actions.is_empty() {
+        ui.label(
+            egui::RichText::new("No controls match your filter.")
+                .small()
+                .color(pal.text_muted),
+        );
+    } else {
+        egui::Grid::new("prefs_controls_grid")
+            .num_columns(3)
+            .striped(true)
+            .spacing(Vec2::new(10.0, 4.0))
+            .show(ui, |ui| {
+                for act in actions {
+                    let kb = prefs.controls.binding_for(act);
+                    let capturing = *capturing_action == Some(act);
+                    ui.label(action_label(act));
+                    ui.label(
+                        egui::RichText::new(format_binding(kb))
+                            .monospace()
+                            .color(pal.accent),
+                    );
+                    let btn_lbl = if capturing { "Press key..." } else { "Rebind" };
+                    if vgui_button(ui, btn_lbl, capturing, pal).clicked() {
+                        *capturing_action = Some(act);
+                    }
+                    ui.end_row();
+                }
+            });
+    }
 
     changed
 }
@@ -817,6 +857,7 @@ fn render_section_export(
                 (ExportFormat::Png, "PNG"),
                 (ExportFormat::Jpg, "JPG"),
                 (ExportFormat::Bmp, "BMP"),
+                (ExportFormat::Tga, "TGA"),
             ] {
                 if vgui_button(ui, lbl, prefs.export.default_format == fmt, pal).clicked() {
                     prefs.export.default_format = fmt;
